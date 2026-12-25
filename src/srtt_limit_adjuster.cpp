@@ -53,7 +53,7 @@
 #include <vector>
 #include <intrin.h>
 
-#define ADJUSTER_VERSION "1.0.0"
+#define ADJUSTER_VERSION "1.0.1"
 
 char g_IniPath[MAX_PATH];
 static char g_LogPath[MAX_PATH];

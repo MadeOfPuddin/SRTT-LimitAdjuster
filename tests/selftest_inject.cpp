@@ -1243,6 +1243,93 @@ static bool WritableTo(DWORD buf, DWORD size)
     return buf && !IsBadWritePtr((void*)buf, 1) && !IsBadWritePtr((void*)(buf + size - 1), 1);
 }
 
+// The pools of character_definitions.xtbl, set up and filled by the game's own functions. The loader of the table
+// is replaced by one that takes the memory a big table needs, through the game's allocator.
+static DWORD g_DefLoads, g_DefArgs, g_DefFails;
+static DWORD __cdecl FakeDefLoad(DWORD pool, DWORD a, DWORD b, DWORD c)
+{
+    g_DefLoads++;
+    g_DefArgs += pool == 0x05E9FBE0 && a == 0x01193C80 && b == 0x0112088C && c == 0;
+    for (int i = 0; i < 4000; i++)
+    {
+        DWORD args[4] = { 105, 0, 0, 0 }, p = Call(0x00DB1640, pool, 4, args);
+        if (!p || !WritableTo(p, 105)) g_DefFails++;
+        else memset((void*)p, 0xCC, 105);
+    }
+    return 0;
+}
+__declspec(naked) static void FakeDefLoadStub()         // ecx = pool, 3 stack arguments, caller cleans up
+{
+    __asm {
+        push dword ptr [esp + 12]
+        push dword ptr [esp + 12]
+        push dword ptr [esp + 12]
+        push ecx
+        call FakeDefLoad
+        add esp, 16
+        ret
+    }
+}
+
+static void TestDefinitionPools()
+{
+    Out("-- character definition pools\n");
+    const DWORD STR = 0x05E9FB80, DATA = 0x05E9FBE0;
+    // strings
+    DWORD init[3] = { 0x05E9AB70, 0x5000, 0x01193D24 };
+    Call(0x00DB4CA0, STR, 3, init);
+    At<DWORD>(STR) = STR_VT;
+    CHECK(At<DWORD>(STR + 0x38) != 0x05E9AB70 && At<DWORD>(STR + 0x3C) == 0x80000, "definition names %08X / %X",
+          At<DWORD>(STR + 0x38), At<DWORD>(STR + 0x3C));
+    static DWORD at[2000];
+    int bad = 0;
+    char name[64];
+    for (int i = 0; i < 2000; i++)
+    {
+        snprintf(name, sizeof name, "npc_selftest_definition_name_%04d", i);
+        DWORD args[3] = { (DWORD)name, 0, 0 };
+        at[i] = Call(0x00DB5500, STR, 3, args);
+        bad += !at[i];
+    }
+    CHECK(bad == 0, "%d definition names without room", bad);
+    CHECK(At<DWORD>(STR + 0x44) > 0x5000, "names use only %u bytes", At<DWORD>(STR + 0x44));
+    for (int i = 0; i < 2000 && !bad; i++)
+    {
+        snprintf(name, sizeof name, "npc_selftest_definition_name_%04d", i);
+        bad += strcmp((char*)at[i], name) != 0;
+    }
+    DWORD used = At<DWORD>(STR + 0x44), again[3] = { (DWORD)name, 0, 0 };
+    CHECK(bad == 0 && Call(0x00DB5500, STR, 3, again) == at[1999] && At<DWORD>(STR + 0x44) == used, "names damaged / stored twice");
+    // data: set up like the static initialiser 0x0100F800 does it, then the game's call
+    DWORD mem[5] = { 0x05E92B70, 0x8000, 0x01193D34, 1, 0 };
+    Call(0x00DB1400, DATA, 5, mem);
+    At<DWORD>(DATA) = 0x01120ACC;
+    DWORD stub = CallTarget(0x00BE3D8A);
+    CHECK(stub && stub != 0x00BE3A30, "definition data call %08X", stub);
+    BYTE keep[5];
+    memcpy(keep, (void*)0x00BE3A30, 5);
+    DWORD prot;
+    VirtualProtect((void*)0x00BE3A30, 5, PAGE_EXECUTE_READWRITE, &prot);
+    At<BYTE>(0x00BE3A30) = 0xE9;
+    At<DWORD>(0x00BE3A31) = (DWORD)FakeDefLoadStub - 0x00BE3A35;
+    __asm {
+        push esi
+        push 0
+        push 0x0112088C
+        push 0x01193C80
+        mov ecx, 0x05E9FBE0
+        call stub
+        add esp, 12
+        pop esi
+    }
+    memcpy((void*)0x00BE3A30, keep, 5);
+    VirtualProtect((void*)0x00BE3A30, 5, prot, &prot);
+    CHECK(g_DefLoads == 1 && g_DefArgs == 1, "definition loader calls %u, right arguments %u", g_DefLoads, g_DefArgs);
+    CHECK(At<DWORD>(DATA + 0x38) != 0x05E92B70 && At<DWORD>(DATA + 0x3C) == 0x80000 && g_DefFails == 0
+          && At<DWORD>(DATA + 0x44) == 4000 * 105, "definition data %08X / %X, used %u, %u failed", At<DWORD>(DATA + 0x38),
+          At<DWORD>(DATA + 0x3C), At<DWORD>(DATA + 0x44), g_DefFails);
+}
+
 static void TestAutoPools(NeedFn need)
 {
     DWORD c;
@@ -2609,6 +2696,7 @@ static DWORD WINAPI TestThread(LPVOID)
                 TestCoop();
                 TestSlots();
                 TestCharacters();
+                TestDefinitionPools();
                 TestCheats();
                 TestAnimGroups();
                 TestAnimProps();

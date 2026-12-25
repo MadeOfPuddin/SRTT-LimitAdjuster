@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.0.1 (2026-12-25)
+
+- Fixes a crash while the game starts when mods add a few characters
+  (`character_definitions.xtbl`). The memory for the names in that table is
+  now 512 KB instead of 20 KB, and for its heads and props 512 KB instead of
+  32 KB. Both were almost full in the unmodded game with its DLC. There is
+  nothing to set in the ini.
+- The log shows how full both are.
+
 ## 1.0.0 (2026-12-25)
 
 First public release.

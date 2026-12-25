@@ -132,7 +132,7 @@ static SafetyHookMid g_CustStrInitHook;
 // pools whose buffer is ours: the mid hook in the shared initialiser FUN_00DB4CA0 hands it out (esi = pool object),
 // or it was put into the object because that initialiser had already run
 struct PoolRedirect { DWORD obj; BYTE* buf; DWORD size; };
-static PoolRedirect g_PoolRedirects[4];
+static PoolRedirect g_PoolRedirects[8];
 static int g_PoolRedirectN;
 
 static void CustStrInitMid(SafetyHookContext& c)
