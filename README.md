@@ -220,6 +220,12 @@ Your saves keep working, each with 20 of its DLC and added garage cars.
 - `[Anim] AnimFiles` (more than 7,500 animation files) is experimental and
   off by default.
 - The garage still holds 64 stored cars.
+- Saves store garage cars by slot number, not by name. If you remove, replace
+  or reorder mods that add cars, added cars in your garage can turn into other
+  added cars, with wrong parts or colors, and that may crash the game. Before you
+  change those mods, take the added cars out of the garage and save. Adding a
+  car that loads after the others is safe. Added weapons are stored by name,
+  so they aren't affected.
 - Cars that went missing from a save before this plugin was installed can't
   be brought back.
 
