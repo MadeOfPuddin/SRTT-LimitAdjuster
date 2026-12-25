@@ -2,6 +2,12 @@
 
 ## 1.0.1 (2026-12-25)
 
+- **Fixes damaged saves with more than 28 homies.** A save has room for 28.
+  The game writes all of them, so with 29 or more (possible since 1.0.0) they
+  overwrote the respect in the save, and loading it could crash. Now at
+  most 28 are written, the ones in use first; the others stay callable.
+  Damaged saves load again, but respect that was overwritten can't be brought
+  back: load an older save if you have one.
 - Fixes a crash while the game starts when mods add a few characters
   (`character_definitions.xtbl`). The memory for the names in that table is
   now 512 KB instead of 20 KB, and for its heads and props 512 KB instead of

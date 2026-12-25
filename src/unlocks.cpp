@@ -236,6 +236,8 @@ static DWORD HomieGrow(DWORD want)
     return want;
 }
 
+static bool InstallHomieSave();
+
 static bool InstallHomiePool(DWORD n)
 {
     if (!CheckOps("homies", HOMIE_OPS, COUNT(HOMIE_OPS)))
@@ -246,6 +248,7 @@ static bool InstallHomiePool(DWORD n)
         return false;
     }
     if (Read32(HOMIE_TOTAL) != 0) { Log("  homies: already loaded (%u), NOT patched", Read32(HOMIE_TOTAL)); return false; }
+    if (!InstallHomieSave()) return false;
     InitHomies(0, n);
     MoveOps(HOMIE_OPS, COUNT(HOMIE_OPS), HOMIE_POOL, (DWORD)g_Homies);
     Write8(HOMIE_CAP, (BYTE)n);
@@ -253,6 +256,112 @@ static bool InstallHomiePool(DWORD n)
     AddUsage("main homies", HomieUsage);
     Log("  homies: main pool %u -> %u at 0x%08X (%u operands + cap)", HOMIE_OLD, n, (DWORD)g_Homies,
         (unsigned)COUNT(HOMIE_OPS));
+    return true;
+}
+
+// ---- homies in a save ------------------------------------------------------------
+// A save has room for 28 main homies (+0x4334: name hash, state), followed by their number (+0x4414, word), a flag
+// (+0x4416, word) and four player fields: total respect +0x4418, respect within the level +0x441C, respect level
+// +0x4420 and +0x4424 (0 in every save seen). The writer FUN_00B96A00 stores ALL main homies without a bound: the 29th
+// replaces the number and the total respect, the 30th and 31st the other fields, and the reader FUN_00B994E0 then runs
+// off the end of the save: a crash while it loads.
+//   save  at most 28 are written, those with a state other than 0 first. State 0 is what every homie starts with
+//         (callable once unlocked, FUN_007E64F0), so nothing is lost with a homie that is left out
+//   load  homies missing in the save go back to state 0 (else they'd keep the state of the game played before).
+//         A save that was already damaged that way loads again: its number is taken as 28 and the total respect is
+//         added up from the level; respect that was overwritten starts at 0 within its level
+// The save buffer itself is never changed when loading: garage.cpp recognises saves by their content.
+// Hooked: the handler pointers in the save-section table (entry = save, load, co-op client save, load, version).
+static const DWORD SECTION_PLAYER_LOAD = 0x0118F280, FN_PLAYER_LOAD = 0x00B96BF0;
+static const DWORD SECTION_HOMIES = 0x0118F2B8, FN_HOMIES_SAVE = 0x00B96A00, FN_HOMIES_LOAD = 0x00B994E0;
+static const DWORD FN_HOMIE_STATE = 0x007E50D0;          // cdecl (record, state)
+static const DWORD FN_LEVEL_RESPECT = 0x0060DBD0;        // cdecl (level) -> respect needed to finish it
+static const DWORD SAVE_HOMIES = 0x4334, SAVE_HOMIE_COUNT = 0x4414;
+static const int SAVE_HOMIE_MAX = 28, RESPECT_LEVELS = 50;
+typedef void (__cdecl* SectionFn)(BYTE*, DWORD);
+
+static bool HomieCountDamaged(const BYTE* save)
+{
+    short n = *(const short*)(save + SAVE_HOMIE_COUNT);
+    return n < 0 || n > SAVE_HOMIE_MAX;
+}
+
+static void __cdecl SaveHomies(BYTE* save, DWORD arg)
+{
+    DWORD n = Read32(HOMIE_COUNT);
+    if (n <= SAVE_HOMIE_MAX)
+    {
+        ((SectionFn)FN_HOMIES_SAVE)(save, arg);
+        return;
+    }
+    static BYTE all[SAVE_HOMIES + (HOMIE_MAX + 1) * 8];   // the game's list with all of them; states are right, the
+    ((SectionFn)FN_HOMIES_SAVE)(all, arg);                // flag has replaced half of the 29th hash
+    int out = 0;
+    for (int pass = 0; pass < 2; pass++)
+        for (DWORD i = 0; i < n && i < HOMIE_MAX && out < SAVE_HOMIE_MAX; i++)
+        {
+            DWORD state = *(DWORD*)(all + SAVE_HOMIES + i * 8 + 4);
+            if ((state != 0) != (pass == 0)) continue;
+            DWORD* o = (DWORD*)(save + SAVE_HOMIES + out++ * 8);
+            o[0] = *(DWORD*)(g_Homies + i * HOMIE_SIZE + 0x20);
+            o[1] = state;
+        }
+    *(WORD*)(save + SAVE_HOMIE_COUNT) = (WORD)out;
+    *(WORD*)(save + SAVE_HOMIE_COUNT + 2) = *(WORD*)(all + SAVE_HOMIE_COUNT + 2);
+}
+
+static void __cdecl LoadHomies(BYTE* save, DWORD arg)
+{
+    WORD stored = *(WORD*)(save + SAVE_HOMIE_COUNT);
+    if (HomieCountDamaged(save)) *(WORD*)(save + SAVE_HOMIE_COUNT) = SAVE_HOMIE_MAX;
+    int n = *(short*)(save + SAVE_HOMIE_COUNT);
+    for (DWORD i = 0; i < Read32(HOMIE_COUNT) && i < HOMIE_MAX; i++)
+    {
+        BYTE* r = g_Homies + i * HOMIE_SIZE;
+        bool found = false;
+        for (int k = 0; k < n && !found; k++)
+            found = *(DWORD*)(save + SAVE_HOMIES + k * 8) == *(DWORD*)(r + 0x20);
+        if (!found) ((void (__cdecl*)(BYTE*, DWORD))FN_HOMIE_STATE)(r, 0);
+    }
+    ((SectionFn)FN_HOMIES_LOAD)(save, arg);
+    *(WORD*)(save + SAVE_HOMIE_COUNT) = stored;
+}
+
+static void __cdecl LoadPlayer(BYTE* save, DWORD arg)     // runs before LoadHomies
+{
+    if (!HomieCountDamaged(save))
+    {
+        ((SectionFn)FN_PLAYER_LOAD)(save, arg);
+        return;
+    }
+    auto need = (int (__cdecl*)(int))FN_LEVEL_RESPECT;
+    int* f = (int*)(save + SAVE_HOMIE_COUNT + 4);        // total, within the level, level, unknown
+    int stored[4];
+    memcpy(stored, f, sizeof stored);
+    if (f[2] < 0 || f[2] > RESPECT_LEVELS) f[2] = 0;
+    if (f[1] < 0 || f[1] >= need(f[2])) f[1] = 0;
+    f[0] = f[1];
+    for (int i = 0; i < f[2]; i++) f[0] += need(i);
+    f[3] = 0;
+    Log("homies: this save was damaged by more than %d homies: respect level %d with %d respect loaded, check it in the game",
+        SAVE_HOMIE_MAX, f[2], f[1]);
+    ((SectionFn)FN_PLAYER_LOAD)(save, arg);
+    memcpy(f, stored, sizeof stored);
+}
+
+// false = the pool must stay at what a save can hold
+static bool InstallHomieSave()
+{
+    if (Read32(SECTION_PLAYER_LOAD) != FN_PLAYER_LOAD || Read32(SECTION_HOMIES) != FN_HOMIES_SAVE
+        || Read32(SECTION_HOMIES + 4) != FN_HOMIES_LOAD || Read32(SECTION_HOMIES + 8) || Read32(SECTION_HOMIES + 12))
+    {
+        Log("  homies: unexpected save handlers at 0x%08X / 0x%08X -- homies NOT raised", SECTION_PLAYER_LOAD, SECTION_HOMIES);
+        return false;
+    }
+    Write32(SECTION_PLAYER_LOAD, (DWORD)LoadPlayer);
+    Write32(SECTION_HOMIES, (DWORD)SaveHomies);
+    Write32(SECTION_HOMIES + 4, (DWORD)LoadHomies);
+    Log("  homies: a save keeps the %d it has room for, those in use first", SAVE_HOMIE_MAX);
     return true;
 }
 

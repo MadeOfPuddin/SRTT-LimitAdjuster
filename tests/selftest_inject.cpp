@@ -1330,6 +1330,87 @@ static void TestDefinitionPools()
           At<DWORD>(DATA + 0x3C), At<DWORD>(DATA + 0x44), g_DefFails);
 }
 
+// Homies past the 28 a save has room for, through the handlers in the save-section table: the game's own writer and
+// reader behind them. The player's reader is replaced by one that notes the respect it is given.
+static int g_SeenRespect[4];
+static void __cdecl FakePlayerLoad(BYTE* save, DWORD) { memcpy(g_SeenRespect, save + 0x4418, sizeof g_SeenRespect); }
+
+static void TestHomieSave()
+{
+    Out("-- homies in a save\n");
+    const DWORD COUNT_ = 0x056B4CD8, TOTAL = 0x056B4CD4, ROOM = 0x4334;
+    typedef void (__cdecl* Fn)(BYTE*, DWORD);
+    Fn load_player = At<Fn>(0x0118F280), save = At<Fn>(0x0118F2B8), load = At<Fn>(0x0118F2BC);
+    CHECK((DWORD)save != 0x00B96A00 && (DWORD)load != 0x00B994E0 && (DWORD)load_player != 0x00B96BF0, "save handlers");
+    DWORD base = At<DWORD>(0x007E4E9F);
+    DWORD keepCount = At<DWORD>(COUNT_), keepTotal = At<DWORD>(TOTAL);
+    static BYTE keep[40 * 0x180], buf[0x1AA00], orig[0x1AA00];
+    memcpy(keep, (void*)base, sizeof keep);
+    auto rec = [&](int i, int o) -> DWORD& { return At<DWORD>(base + i * 0x180 + o); };
+    auto fill = [&](int n)
+    {
+        for (int i = 0; i < 40; i++) { rec(i, 0x20) = 0x51000001 + i * 0x01010101; rec(i, 0xBC) = 0; }
+        At<DWORD>(COUNT_) = At<DWORD>(TOTAL) = n;
+    };
+    auto count = [&] { return (int)*(short*)(buf + 0x4414); };
+    // 40 homies, some of the last ones in use
+    fill(40);
+    rec(2, 0xBC) = 1; rec(27, 0xBC) = 6; rec(28, 0xBC) = 6; rec(33, 0xBC) = 1; rec(39, 0xBC) = 6;
+    memset(buf, 0xA5, sizeof buf);
+    save(buf, 0);
+    bool clean = true;
+    for (int i = 0; i < (int)sizeof buf; i++)
+        if ((i < (int)ROOM || i >= 0x4418) && buf[i] != 0xA5) clean = false;
+    CHECK(clean && count() == 28, "homies written outside their room, count %d", count());
+    // back: the ones in use keep their state, a homie that isn't in the save starts fresh
+    for (int i = 0; i < 40; i++) rec(i, 0xBC) = 1;
+    load(buf, 0);
+    int bad = 0;
+    for (int i = 0; i < 40; i++)
+        bad += rec(i, 0xBC) != (DWORD)(i == 2 || i == 33 ? 1 : i == 27 || i == 28 || i == 39 ? 6 : 0);
+    CHECK(bad == 0, "%d homie states wrong after loading", bad);
+    // 28: exactly what the game writes
+    fill(28);
+    rec(5, 0xBC) = 6;
+    memset(buf, 0, sizeof buf);
+    memset(orig, 0, sizeof orig);
+    save(buf, 0);
+    ((Fn)0x00B96A00)(orig, 0);
+    CHECK(!memcmp(buf, orig, sizeof buf) && count() == 28, "28 homies written differently");
+    // a save the game's writer has damaged with 31: loads, its respect is made sensible, the buffer stays as it is
+    fill(31);
+    rec(28, 0xBC) = rec(29, 0xBC) = rec(30, 0xBC) = 6;
+    memset(buf, 0, sizeof buf);
+    ((Fn)0x00B96A00)(buf, 0);
+    CHECK(count() < 0 || count() > 28, "count %d not damaged", count());
+    memcpy(orig, buf, sizeof buf);
+    BYTE jump[5];
+    memcpy(jump, (void*)0x00B96BF0, 5);
+    DWORD prot;
+    VirtualProtect((void*)0x00B96BF0, 5, PAGE_EXECUTE_READWRITE, &prot);
+    At<BYTE>(0x00B96BF0) = 0xE9;
+    At<DWORD>(0x00B96BF1) = (DWORD)FakePlayerLoad - 0x00B96BF5;
+    for (int i = 0; i < 50; i++) At<DWORD>(0x048B78DC + i * 100) = 2000 + i * 100;
+    load_player(buf, 0);
+    int total = 0;
+    for (int i = 0; i < 6; i++) total += 2000 + i * 100;
+    CHECK(g_SeenRespect[0] == total && g_SeenRespect[1] == 0 && g_SeenRespect[2] == 6 && g_SeenRespect[3] == 0,
+          "damaged respect: %d / %d / %d / %d", g_SeenRespect[0], g_SeenRespect[1], g_SeenRespect[2], g_SeenRespect[3]);
+    load(buf, 0);
+    CHECK(!memcmp(buf, orig, sizeof buf), "the save buffer was changed while loading");
+    // a good one passes through untouched
+    *(short*)(buf + 0x4414) = 25;
+    int good[4] = { 4678, 333, 2, 0 };
+    memcpy(buf + 0x4418, good, sizeof good);
+    load_player(buf, 0);
+    CHECK(!memcmp(g_SeenRespect, good, sizeof good), "respect of a good save changed");
+    memcpy((void*)0x00B96BF0, jump, 5);
+    VirtualProtect((void*)0x00B96BF0, 5, prot, &prot);
+    memcpy((void*)base, keep, sizeof keep);
+    At<DWORD>(COUNT_) = keepCount;
+    At<DWORD>(TOTAL) = keepTotal;
+}
+
 static void TestDocumentNames()
 {
     Out("-- interface document names\n");
@@ -2728,6 +2809,7 @@ static DWORD WINAPI TestThread(LPVOID)
                 TestCharacters();
                 TestDefinitionPools();
                 TestDocumentNames();
+                TestHomieSave();
                 TestCheats();
                 TestAnimGroups();
                 TestAnimProps();
