@@ -1,0 +1,31 @@
+# Changelog
+
+## 1.0.0 (2026-12-25)
+
+First public release.
+
+- Raises the table, slot and memory limits listed in the README.
+- With the SRTT Packfile Loader installed, most limits are raised at every
+  start to what the installed mods need (`[Auto]`).
+- The UI element pools get more room whenever they fill up while playing.
+- The memory for in-game texts grows when mods bring more than fits.
+- Makes room for the Packfile Loader's mod packfiles and interface textures.
+- Added cars, weapons and effects get slots after the DLC's instead of being
+  overwritten. Added animation groups work, including their reloads.
+- Keeps every DLC and added car in the garage. The game's saves only have
+  room for 20, the others go to a small file next to the save.
+- Vehicles marked with `Chassis_Can_Crush` crush cars like tanks do.
+- A plus in the menus marks clothing, hair, cars, weapons and rims that mods
+  add (`[Content] AddedItemIcons`). DLC hair, weapons and phone vehicles get
+  the game's DLC symbol (`DlcIcons`). `ContentSymbols` sets which menus.
+- The number of objects one explosion can damage can be raised in the ini.
+- Bullet holes, blood and tyre marks no longer disappear early: 1,536 at the
+  same time instead of 256.
+- Every limit's use is logged while playing, with a warning above 90%.
+- Optional extra logging for mod makers (`[Diag]`).
+- Fixes for unlockable saves, character definitions and failed item
+  allocations.
+- Co-op item numbers get wider by themselves when mods bring the game past
+  512 items.
+- Checks the game exe before patching. The Steam and GOG
+  `SaintsRowTheThird_DX11.exe` are supported; anything else is left alone.
