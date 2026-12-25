@@ -16,6 +16,13 @@ cars. The Packfile Loader loads the files themselves.
 On its own it adds no content. The SRTT Packfile Loader works without it for
 smaller mods, but needs it for bigger ones and for added cars and weapons.
 
+## New in 1.0.1
+
+**Update if you use 1.0.0.** With 29 or more homies, 1.0.0 can damage your
+save: the game overwrites your respect in it, and loading it can crash. 1.0.1
+fixes that, a crash at start with a few added characters, and makes room for
+more interface screens. All changes are in `CHANGELOG.md`.
+
 ## Requirements
 
 - Saints Row: The Third, Steam or GOG version, started in **DX10/DX11 mode**
@@ -76,6 +83,8 @@ above that without you editing the ini:
 | Streamable containers | 9,000 | 65,520 | 65,520 | |
 | Weapon store camera views | 46 | 255 | 255 | |
 | Characters | 468 | 1,024 | 4,096 | with the loader |
+| Names in `character_definitions` | 20 KB | 512 KB | 512 KB | |
+| Heads and props in `character_definitions` | 32 KB | 512 KB | 512 KB | |
 | Spawn ranks | 55 | 256 | 1,024 | with the loader |
 | AI personalities | 20 | 64 | 255 | with the loader |
 | Cheats | 200 | 400 | 4,096 | with the loader |
@@ -89,6 +98,7 @@ above that without you editing the ini:
 | Objects damaged per explosion | 64 | 64 | 4,096 | |
 | Decals (bullet holes, blood, tyre marks) | 256 | 1,536 | 4,096 | |
 | UI images | 1,664 | 2,048 | 2,304 | with the loader |
+| Names of UI screens and their scripts | 12 KB | 64 KB | 64 KB | |
 | Texts of the game / of the DLC | 1088 KB / 50 KB | 1088 KB / 50 KB | 64 MB each | with the loader |
 
 If a mod has very large explosions that leave nearby people or cars unharmed,
@@ -181,6 +191,7 @@ gets while you play, for example `vehicles: 144 / 256 used`.
 | `decals` full, without a warning | Normal. The game removes the oldest decal when it needs room. |
 | the same for `animation files` | Normal, also without mods. The game loads animations as you play and reuses freed entries once all 7,500 are taken. |
 | `another plugin takes care of the garage` | Another plugin already keeps the garage cars past 20. Only one of them does it. |
+| `this save was damaged by more than 28 homies` | The save was made with 1.0.0. It loads, but check your respect. If it is wrong, load an older save. |
 | `belongs to another save` | The `.garage` file doesn't match the save, so only its 20 DLC and added cars were loaded. |
 | `more than the engine ceiling` | Your mods need more than the game can handle. Remove some. |
 
@@ -204,6 +215,8 @@ Your saves keep working, each with 20 of its DLC and added garage cars.
 
 - Other plugins that raise the same limits conflict with this one. Use one.
 - A save keeps at most 200 unlocked cheats.
+- A save has room for the status of 28 homies, and those in use come first.
+  The others start fresh after loading and can still be called once unlocked.
 - `[Anim] AnimFiles` (more than 7,500 animation files) is experimental and
   off by default.
 - The garage still holds 64 stored cars.
