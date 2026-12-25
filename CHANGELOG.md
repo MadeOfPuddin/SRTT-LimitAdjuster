@@ -7,7 +7,9 @@
   now 512 KB instead of 20 KB, and for its heads and props 512 KB instead of
   32 KB. Both were almost full in the unmodded game with its DLC. There is
   nothing to set in the ini.
-- The log shows how full both are.
+- Mods can add more interface screens: the memory for the names of screens and
+  their scripts is now 64 KB instead of 12 KB, which was 98% full.
+- The log shows how full all three are.
 
 ## 1.0.0 (2026-12-25)
 

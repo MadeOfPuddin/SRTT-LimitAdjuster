@@ -422,11 +422,26 @@ static void InstallLut()
         LUT_OLD / 1024, v / 1024, v / 0x20000, LUT_MALLOC, LUT_POOL, Read32(LUTC_SIZE));
 }
 
+// ---- names of the interface documents -------------------------------------------------------
+// String pool "UI String Pool" 0x0564F078: names of every vint document, its scripts, bitmaps and the documents it uses,
+// each stored once. FUN_007B2650 allocates 12000 bytes for it at the first load of the documents and sets it up through
+// the shared initialiser; the unmodded game leaves ~240 of them. A new document takes about 60. The names stay until
+// the game exits. The pool gets our buffer instead (RedirectStringPool), the game's block stays unused.
+static const DWORD DOCSTR_OBJ = 0x0564F078, DOCSTR_OLD = 12000, DOCSTR_SIZE = 0x10000;
+static bool DocNamesUsage(DWORD& used, DWORD& cap) { return PoolUsage(DOCSTR_OBJ, used, cap); }
+
+static void InstallDocumentNames()
+{
+    AddUsage("interface document names", DocNamesUsage, true);
+    RedirectStringPool("interface document names", DOCSTR_OBJ, 0, DOCSTR_OLD, DOCSTR_SIZE);
+}
+
 void InstallInterface()
 {
     InstallLut();
     InstallVintPools();
     InstallUiSlot();
+    InstallDocumentNames();
     DWORD n = (DWORD)IniInt("Interface", "Images", 2048);
     DWORD kb = (DWORD)IniInt("Interface", "ImageNamesKB", 128);
     if (n > IM_MAX) n = IM_MAX;

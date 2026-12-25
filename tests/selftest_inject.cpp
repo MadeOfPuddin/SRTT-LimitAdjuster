@@ -1330,6 +1330,36 @@ static void TestDefinitionPools()
           At<DWORD>(DATA + 0x3C), At<DWORD>(DATA + 0x44), g_DefFails);
 }
 
+static void TestDocumentNames()
+{
+    Out("-- interface document names\n");
+    const DWORD POOL = 0x0564F078;
+    static BYTE vanilla[12000];                             // the game's block, as FUN_007B2650 passes it
+    DWORD init[3] = { (DWORD)vanilla, 12000, At<DWORD>(0x01300EDC) }, zero[2] = { 0, 0 };
+    At<DWORD>(POOL) = STR_VT;
+    Call(0x00DB4CA0, POOL, 3, init);
+    Call(0x00DB4D00, POOL, 2, zero);
+    CHECK(At<DWORD>(POOL + 0x38) != (DWORD)vanilla && At<DWORD>(POOL + 0x3C) == 0x10000 && At<DWORD>(POOL + 0x44) == 0
+          && WritableTo(At<DWORD>(POOL + 0x38), 0x10000), "document names %08X / %X", At<DWORD>(POOL + 0x38), At<DWORD>(POOL + 0x3C));
+    static DWORD at[1500];
+    int bad = 0;
+    char name[64];
+    for (int i = 0; i < 1500; i++)
+    {
+        snprintf(name, sizeof name, "vdo_selftest_document_%04d.vint_doc", i);
+        DWORD args[3] = { (DWORD)name, 0, 0 };
+        at[i] = Call(0x00DB5500, POOL, 3, args);
+        bad += !at[i];
+    }
+    CHECK(bad == 0, "%d document names without room", bad);
+    for (int i = 0; i < 1500 && !bad; i++)
+    {
+        snprintf(name, sizeof name, "vdo_selftest_document_%04d.vint_doc", i);
+        bad += strcmp((char*)at[i], name) != 0;
+    }
+    CHECK(bad == 0 && At<DWORD>(POOL + 0x44) > 4 * 12000, "document names damaged, %u bytes used", At<DWORD>(POOL + 0x44));
+}
+
 static void TestAutoPools(NeedFn need)
 {
     DWORD c;
@@ -2697,6 +2727,7 @@ static DWORD WINAPI TestThread(LPVOID)
                 TestSlots();
                 TestCharacters();
                 TestDefinitionPools();
+                TestDocumentNames();
                 TestCheats();
                 TestAnimGroups();
                 TestAnimProps();
