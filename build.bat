@@ -10,10 +10,10 @@ set SH=third_party\safetyhook_zydis
 cl.exe /nologo /LD /O2 /EHsc /MT /W3 /D_CRT_SECURE_NO_WARNINGS /std:c++latest /I %SH% ^
   /Fobuild\ /Fe:build\LimitAdjuster.dll ^
   src\srtt_limit_adjuster.cpp src\unlocks.cpp src\items.cpp src\audio.cpp src\vehicles.cpp src\customization.cpp ^
-  src\interface.cpp src\texts.cpp src\stores.cpp src\coop.cpp src\slots.cpp src\characters.cpp src\cheats.cpp src\animgroups.cpp ^
-  src\animprops.cpp src\animext.cpp src\ranks.cpp src\personalities.cpp src\effects.cpp src\garage.cpp ^
+  src\interface.cpp src\texts.cpp src\stores.cpp src\coop.cpp src\slots.cpp src\characters.cpp src\gangstyles.cpp src\cheats.cpp src\animgroups.cpp ^
+  src\animprops.cpp src\animext.cpp src\ranks.cpp src\personalities.cpp src\behaviors.cpp src\effects.cpp src\garage.cpp ^
   src\content.cpp src\content_vehicles.cpp src\content_weapons.cpp src\content_effects.cpp src\content_animgroups.cpp ^
-  src\content_crush.cpp src\content_icons.cpp src\sim_lookups.cpp src\diag.cpp ^
+  src\content_crush.cpp src\content_stores.cpp src\content_autounlock.cpp src\content_levels.cpp src\content_activities.cpp src\content_gangcars.cpp src\content_gangfix.cpp src\content_resist.cpp src\content_icons.cpp src\sim_lookups.cpp src\diag.cpp ^
   %SH%\safetyhook.cpp %SH%\Zydis.c /link /MACHINE:X86 || exit /b 1
 copy /y build\LimitAdjuster.dll build\LimitAdjuster.asi >nul
 echo built build\LimitAdjuster.asi

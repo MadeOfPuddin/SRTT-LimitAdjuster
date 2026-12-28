@@ -19,9 +19,10 @@
 //   animgroups.cpp     animation groups
 //   animprops.cpp      animations, animation triggers + sounds, animation table and start-up memory
 //   animext.cpp        experimental: more animation files
-//   garage.cpp         DLC / added cars kept in the garage past the 20 of a save
+//   garage.cpp         DLC / added cars kept in the garage past the 20 of a save, added cars found by name
 //   effects.cpp        explosions, effects, vfx, objects damaged per explosion
-//   content*.cpp       packfile limits, added cars / weapons / effects / animation groups, crushing cars
+//   content*.cpp       packfile limits, added cars / weapons / effects / animation groups, crushing cars, DLC clothing in stores,
+//                      level rewards for saves past the level
 //                      ([Content])
 //   sim_lookups.cpp   which cloth physics file each item uses ([Diag] SimLookups)
 //   diag.cpp           extra logging ([Diag])
@@ -53,7 +54,7 @@
 #include <vector>
 #include <intrin.h>
 
-#define ADJUSTER_VERSION "1.0.1"
+#define ADJUSTER_VERSION "1.0.2"
 
 char g_IniPath[MAX_PATH];
 static char g_LogPath[MAX_PATH];
@@ -458,9 +459,12 @@ static void Install(HMODULE mod)
     Group("[Vehicles]", InstallVehicles);
     Group("[Customization]", InstallCustomization);
     Group("[Customization] slots", InstallSlots);
+    Group("[Characters] memory", InstallCharacterSlots);
     Group("[Characters]", InstallCharacters);
+    Group("[Characters] gang styles", InstallGangStyles);
     Group("[Characters] spawn ranks", InstallRanks);
     Group("[Characters] personalities", InstallPersonalities);
+    Group("[Characters] behaviours", InstallBehaviors);
     Group("[Cheats]", InstallCheats);
     Group("[Anim]", InstallAnimGroups);
     Group("[Anim] properties", InstallAnimProps);
@@ -476,6 +480,12 @@ static void Install(HMODULE mod)
     Group("[Content] effects", InstallAddedEffects);
     Group("[Content] animation groups", InstallAnimGroupContent);
     Group("[Content] chassis crush", InstallChassisCrush);
+    Group("[Content] clothing stores", InstallClothingStores);
+    Group("[Content] level rewards", InstallLevelRewards);
+    Group("[Content] activity rewards", InstallActivityRewards);
+    Group("[Content] gang vehicles", InstallGangCars);
+    Group("[Content] chosen gang", InstallGangFixes);
+    Group("[Content] damage types", InstallDamageTypes);
     Group("[Content] added items", InstallAddedIcons);
     Group("[Diag]", InstallDiag);
     Group("[Diag] cloth physics", InstallSimLookups);

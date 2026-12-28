@@ -436,8 +436,41 @@ static void InstallDocumentNames()
     RedirectStringPool("interface document names", DOCSTR_OBJ, 0, DOCSTR_OLD, DOCSTR_SIZE);
 }
 
+// ---- script memory: 8 -> 16 MB -------------------------------------------------------------------------------------
+// All Lua scripts (interface and missions) share one heap: a dlmalloc (FUN_00E7D1F0) whose "more core" FUN_00E7C810 hands
+// out one fixed block (base 0x06187964, size 0x06187968, end of the part in use 0x0618796C, which only grows). When it
+// is used up, scripts fail with "not enough memory". FUN_005D3440 allocates the block (aligned malloc, push), stores its
+// size in the pool 0x0489D620, takes all of it from the pool again (push) and hands it to the heap by FUN_00E7C7E0 (push):
+// four imm32s. FUN_00E7C2C0 compares what is in use with the size: above 60% it collects garbage a step at a time, above
+// 80% everything at every call. Both scale with the size.
+static const DWORD SCRIPT_OPS[] = {0x005D3C07, 0x005D3C47, 0x005D3DC1, 0x005D3DC9};
+static const DWORD SCRIPT_OLD = 0x800000, SCRIPT_NEW = 0x1000000;
+static const DWORD SCRIPT_BASE = 0x06187964, SCRIPT_SIZE = 0x06187968, SCRIPT_TOP = 0x0618796C;
+static bool ScriptUsage(DWORD& used, DWORD& cap)
+{
+    const DWORD base = Read32(SCRIPT_BASE), top = Read32(SCRIPT_TOP);
+    cap = Read32(SCRIPT_SIZE);
+    used = top > base ? top - base : 0;
+    return base && used;
+}
+static void InstallScriptMemory()
+{
+    AddUsage("script memory (peak)", ScriptUsage, true);
+    static const BYTE STORE[] = {0xC7, 0x05, 0x5C, 0xD6, 0x89, 0x04};       // mov [0x0489D65C], imm32
+    bool ok = Matches(SCRIPT_OPS[1] - sizeof STORE, STORE, sizeof STORE);
+    for (DWORD at : SCRIPT_OPS) ok = ok && Read32(at) == SCRIPT_OLD && (at == SCRIPT_OPS[1] || Read8(at - 1) == 0x68);
+    if (!ok || CallTarget(0x005D3DD8) != 0x00E7C7E0)
+    {
+        Log("  script memory: unexpected code at 0x%08X..0x%08X -- NOT raised", SCRIPT_OPS[0], SCRIPT_OPS[3]);
+        return;
+    }
+    for (DWORD at : SCRIPT_OPS) Write32(at, SCRIPT_NEW);
+    Log("  script memory: %u -> %u KB", SCRIPT_OLD / 1024, SCRIPT_NEW / 1024);
+}
+
 void InstallInterface()
 {
+    InstallScriptMemory();
     InstallLut();
     InstallVintPools();
     InstallUiSlot();

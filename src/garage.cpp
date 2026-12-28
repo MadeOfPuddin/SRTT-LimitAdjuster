@@ -1,4 +1,4 @@
-// garage.cpp -- DLC / added cars in the garage past the 20 a save has room for
+// garage.cpp -- DLC / added cars in the garage: past the 20 a save has room for, and added cars by name
 //
 // Garage records of vehicle slots >= 0x68 (DLC + added cars) have their own part of a save: a count at
 // +0x191D8 and 0x70-byte records at +0x191DC, room for 20. FUN_00B95870 writes the first 20 but stores
@@ -14,13 +14,26 @@
 // A .garage file names its save by size + CRC32. A save copied to another slot finds its file under the
 // old name as well.
 //
+// A record names its car and variant only by number. The numbers of added cars (slot 121 on) follow the order the
+// mods load in, so they change when a mod is added, removed or moved. The .garage file therefore also holds the
+// name hashes behind every number used in the save, and loading looks up today's numbers. A car that isn't
+// installed (or has no such variant) is kept out of the garage and stored in the file until it is back.
+// A save without these names loads by number, like in the unmodified game.
+//
+//   save=<size>:<crc32>                      the save this file belongs to
+//   rec=<record>                             a car past the 20
+//   name=<slot>:<variant>:<car>:<variant>    what these numbers meant when the save was made (hashes)
+//   gang=<0..2>:<car>                        a chosen gang vehicle that is an added car (content_gangcars.cpp)
+//   away=<record>:<car>:<variant>:<shown>    a car that isn't installed; shown = the variant the menu names
+//
 // The game also restores checkpoints from a buffer that never becomes a file, and a buffer is written by
 // another thread later. So the records are remembered per buffer content, not as "the last ones".
 //
 // Hooked: the handler pointers of save section 28 (0x0118F498: save, load, and the two used by a co-op
-// client), the call that writes a save file (0x00B9555B) and the one that reads it (0x00B941B7).
+// client), the call that writes a save file (0x00B9555B), the one that reads it (0x00B941B7) and the one that
+// empties the garage when a world is loaded, before a save is applied (0x007073B9; also for a new game).
 
-#include "common.h"
+#include "content.h"
 #include <array>
 #include <cstdio>
 #include <cstdlib>
@@ -31,7 +44,7 @@
 
 static const DWORD SECTION = 0x0118F498;              // save-section table entry 28: save, load, co-op client save, load
 static const DWORD HANDLERS[4] = {0x00B98770, 0x00B99DC0, 0x00B98B40, 0x00B9A080};
-static const DWORD CALL_WRITE = 0x00B9555B, CALL_READ = 0x00B941B7;
+static const DWORD CALL_WRITE = 0x00B9555B, CALL_READ = 0x00B941B7, CALL_CLEAR = 0x007073B9;
 static const DWORD FN_ADD_RECORD = 0x005F6760;        // cdecl (out*, list*, save record*), 0 = no room in the garage
 static const DWORD GARAGE_LIST = 0x048A92A0;          // first record (ring, next at +0x7C), +4 count
 static const DWORD IAT_REMOTE_STORAGE = 0x0101F5D0;
@@ -44,12 +57,16 @@ static const WORD FIRST_DLC_SLOT = 0x68, FIRST_ADDED_SLOT = 121;
 
 typedef std::array<BYTE, REC_SIZE> Rec;
 typedef std::vector<Rec> Recs;
+struct Name { WORD slot, variant; DWORD car, name; };           // hashes of the car's and the variant's name
+struct Away { Rec rec; DWORD car, variant, shown; };
+struct Extra { Recs past; std::vector<Name> names; std::vector<Away> away; GangCars gang; };   // what a .garage file holds
 
 static std::mutex g_Lock;
 
 // ---- records -------------------------------------------------------------------------------------------
 static WORD RecSlot(const BYTE* r) { return *(const WORD*)(r + 0xC); }
 static WORD RecVariant(const BYTE* r) { return *(const WORD*)(r + 0xE); }
+static WORD RecShown(const BYTE* r) { return *(const WORD*)(r + 0x10); }   // variant whose name the menu shows, 0xFFFF = none
 static DWORD RecCustomLen(const BYTE* r) { return *(const DWORD*)(r + 4); }
 // as an unlock hands it out (FUN_005F6870), never driven or customized
 static bool FreshGrant(const BYTE* r) { return RecCustomLen(r) == 0 && r[0x6C] == 0x89 && RecSlot(r) >= FIRST_ADDED_SLOT; }
@@ -84,6 +101,27 @@ template <class F> static void EachGarageRecord(F f)
     }
 }
 
+// The game adds a record at the end. Serial numbers count up, so a car that is back belongs in front of the first
+// DLC / added car with a higher one.
+static void PutInPlace(DWORD rec)
+{
+    DWORD head = Read32(GARAGE_LIST), at = 0;
+    EachGarageRecord([&](const BYTE* g)
+    {
+        if (!at && *(const WORD*)(g + 0xE) >= FIRST_DLC_SLOT && *(const DWORD*)(g + 8) > *(const DWORD*)(rec + 8)) at = (DWORD)g;
+    });
+    if (!at || at == rec) return;
+    auto prev = [](DWORD r) -> DWORD& { return *(DWORD*)(r + 0x78); };
+    auto next = [](DWORD r) -> DWORD& { return *(DWORD*)(r + 0x7C); };
+    next(prev(rec)) = next(rec);
+    prev(next(rec)) = prev(rec);
+    prev(rec) = prev(at);
+    next(rec) = at;
+    next(prev(at)) = rec;
+    prev(at) = rec;
+    if (at == head) *(DWORD*)GARAGE_LIST = rec;
+}
+
 static bool InGarage(const BYTE* r)
 {
     bool found = false;
@@ -95,6 +133,92 @@ static bool InGarage(const BYTE* r)
     });
     return found;
 }
+
+// ---- names ---------------------------------------------------------------------------------------------
+// Vehicle info: +0x18 name hash, +0x24 number of variants, +0x28 variants (0x78 bytes: +4 name hash, +0xC number)
+static const BYTE* CarInfo(DWORD slot)                // null: no car in this slot
+{
+    return slot < 0xFFFF ? ((const BYTE*(__cdecl*)(DWORD))0x00AC0970)(slot) : nullptr;
+}
+static DWORD CarHash(const BYTE* info) { return *(const DWORD*)(info + 0x18); }
+
+static DWORD VariantHash(const BYTE* info, WORD variant)    // 0: no such variant
+{
+    const BYTE* v = *(const BYTE* const*)(info + 0x28);
+    for (DWORD i = *(const DWORD*)(info + 0x24); v && i--; v += 0x78)
+        if (*(const WORD*)(v + 0xC) == variant) return *(const DWORD*)(v + 4);
+    return 0;
+}
+
+// today's numbers of a name, 0xFFFF = none; `was` wins if it still has that name
+static WORD FindVariant(const BYTE* info, DWORD hash, WORD was)
+{
+    if (VariantHash(info, was) == hash) return was;
+    const BYTE* v = *(const BYTE* const*)(info + 0x28);
+    for (DWORD i = *(const DWORD*)(info + 0x24); v && i--; v += 0x78)
+        if (*(const DWORD*)(v + 4) == hash) return *(const WORD*)(v + 0xC);
+    return 0xFFFF;
+}
+
+static WORD FindCar(DWORD hash, WORD was)
+{
+    const BYTE* info = CarInfo(was);
+    if (info && CarHash(info) == hash) return was;
+    DWORD slots = Read32(0x00AC0976);                 // the table's size, as vehicles.cpp left it
+    for (DWORD s = FIRST_ADDED_SLOT; s < slots && s < 0xFFFF; s++)
+        if ((info = CarInfo(s)) != nullptr && CarHash(info) == hash) return (WORD)s;
+    return 0xFFFF;
+}
+
+static const Name* FindName(const std::vector<Name>& names, WORD slot, WORD variant)
+{
+    for (const Name& n : names)
+        if (n.slot == slot && n.variant == variant) return &n;
+    return nullptr;
+}
+
+static void AddName(std::vector<Name>& names, WORD slot, WORD variant)
+{
+    if (slot < FIRST_ADDED_SLOT || FindName(names, slot, variant)) return;
+    const BYTE* info = CarInfo(slot);
+    DWORD v = info ? VariantHash(info, variant) : 0;
+    if (v && CarHash(info)) names.push_back({slot, variant, CarHash(info), v});
+}
+
+// gives the record the numbers its car has now; false = the car or its variant isn't installed
+static bool Renumber(Away& a)
+{
+    BYTE* r = a.rec.data();
+    WORD slot = FindCar(a.car, RecSlot(r));
+    const BYTE* info = CarInfo(slot);
+    WORD variant = info ? FindVariant(info, a.variant, RecVariant(r)) : 0xFFFF;
+    if (variant == 0xFFFF) return false;
+    WORD shown = RecShown(r);
+    if (shown != 0xFFFF)
+    {
+        if (a.shown) shown = FindVariant(info, a.shown, shown);
+        if (!a.shown || shown == 0xFFFF) shown = variant;
+    }
+    *(WORD*)(r + 0xC) = slot;
+    *(WORD*)(r + 0xE) = variant;
+    *(WORD*)(r + 0x10) = shown;
+    return true;
+}
+
+// false = no name known for this record: it stays as it is
+static bool Named(const BYTE* r, const std::vector<Name>& names, Away& out)
+{
+    const Name* n = RecSlot(r) >= FIRST_ADDED_SLOT ? FindName(names, RecSlot(r), RecVariant(r)) : nullptr;
+    if (!n) return false;
+    const Name* s = FindName(names, RecSlot(r), RecShown(r));
+    memcpy(out.rec.data(), r, REC_SIZE);
+    out.car = n->car;
+    out.variant = n->name;
+    out.shown = s ? s->name : 0;
+    return true;
+}
+
+static std::vector<Away> g_Away;                      // cars of the current game that aren't installed (game thread)
 
 // ---- which records belong to which save buffer ---------------------------------------------------------
 static DWORD Crc32(const BYTE* p, DWORD n)
@@ -115,16 +239,13 @@ static DWORD Crc32(const BYTE* p, DWORD n)
     return ~c;
 }
 
-struct Known { std::vector<DWORD> save; Recs past; };
-static std::vector<Known> g_Known;                    // oldest first; only saves with a full garage part
+struct Known { std::vector<DWORD> save; Extra extra; };
+static std::vector<Known> g_Known;                    // oldest first; every save made or read, also those without extras
 
-static bool HasPast(const BYTE* buf) { return *(const int*)(buf + OFS_COUNT) >= IN_SAVE; }
-
-static void Remember(const BYTE* buf, const Recs& past)
+static void Remember(const BYTE* buf, Extra extra)
 {
-    if (!HasPast(buf)) return;
     const DWORD* d = (const DWORD*)buf;
-    Known k{std::vector<DWORD>(d, d + SAVE_FILE_SIZE / 4), past};
+    Known k{std::vector<DWORD>(d, d + SAVE_FILE_SIZE / 4), std::move(extra)};
     std::lock_guard<std::mutex> lk(g_Lock);
     for (size_t i = 0; i < g_Known.size(); i++)
         if (g_Known[i].save == k.save)
@@ -138,9 +259,8 @@ static void Remember(const BYTE* buf, const Recs& past)
 
 // The game still fills in other parts of a buffer after Remember, so: the same garage records and the
 // fewest differences in the rest, the newest of equals
-static Recs Recall(const BYTE* buf)
+static Extra Recall(const BYTE* buf)
 {
-    if (!HasPast(buf)) return {};
     std::lock_guard<std::mutex> lk(g_Lock);
     const Known* best = nullptr;
     DWORD bestDiff = 0;
@@ -152,7 +272,7 @@ static Recs Recall(const BYTE* buf)
         for (DWORD d = 0; d < SAVE_FILE_SIZE / 4; d++) diff += k.save[d] != ((const DWORD*)buf)[d];
         if (!best || diff < bestDiff) { best = &k; bestDiff = diff; }
     }
-    return best ? best->past : Recs();
+    return best ? best->extra : Extra{};
 }
 
 // ---- save section 28 -----------------------------------------------------------------------------------
@@ -163,34 +283,61 @@ static void Save(Handler game, BYTE* buf, DWORD arg)
     game(buf, arg);
     if (!buf) return;
     // the writer's order; it has updated every record from its car on the way
-    Recs past;
+    Extra e{};
     int n = 0;
     EachGarageRecord([&](const BYTE* g)
     {
-        if (*(const WORD*)(g + 0xE) >= FIRST_DLC_SLOT && ++n > IN_SAVE) past.push_back(Serialize(g));
+        WORD slot = *(const WORD*)(g + 0xE);
+        if (slot < FIRST_DLC_SLOT) return;
+        if (++n > IN_SAVE) e.past.push_back(Serialize(g));
+        AddName(e.names, slot, *(const WORD*)(g + 0x10));
+        AddName(e.names, slot, *(const WORD*)(g + 0x12));
     });
     int& count = *(int*)(buf + OFS_COUNT);
-    if (count <= IN_SAVE) past.clear();               // the handler gave up before the garage
+    if (count <= IN_SAVE) e.past.clear();             // the handler gave up before the garage
     else count = IN_SAVE;
-    Remember(buf, past);
+    e.away = g_Away;
+    e.gang = GangCarsOf(buf);
+    Remember(buf, std::move(e));
 }
 
-static void Load(Handler game, BYTE* buf, DWORD arg)
+static void Load(Handler game, BYTE* buf, DWORD arg, bool client)
 {
+    g_Away.clear();
     if (!buf || *(const DWORD*)(buf + OFS_VERSION) <= 7)
     {
         game(buf, arg);
+        if (buf) GangCarsLoaded({}, client);
         return;
     }
-    Recs past = Recall(buf);
+    Extra e = Recall(buf);
+    GangCarsLoaded(e.gang, client);                   // their section comes before this one
     // changed for the game's loader only: a checkpoint buffer is loaded again later
     static BYTE original[OFS_RECORDS - OFS_COUNT + IN_SAVE * REC_SIZE];
     memcpy(original, buf + OFS_COUNT, sizeof original);
     int stored = *(int*)(buf + OFS_COUNT), n = stored < 0 ? 0 : stored > IN_SAVE ? IN_SAVE : stored, doubles = 0;
     if (stored > IN_SAVE)
         Log("garage: this save was made without the Limit Adjuster and holds %d of its %d DLC / added cars", IN_SAVE, stored);
-    // An added car whose garage unlock is marked Is_DLC is granted again on every load
     BYTE* recs = buf + OFS_RECORDS;
+    int moved = 0, back = 0;
+    // to today's numbers; false = not installed, now in g_Away
+    auto renumber = [&](BYTE* r)
+    {
+        Away a;
+        if (!Named(r, e.names, a)) return true;
+        if (!Renumber(a)) { g_Away.push_back(a); return false; }
+        if (memcmp(r + 0xC, a.rec.data() + 0xC, 4)) moved++;
+        memcpy(r, a.rec.data(), REC_SIZE);
+        return true;
+    };
+    for (int i = 0; i < n; i++)
+    {
+        BYTE* r = recs + i * REC_SIZE;
+        if (renumber(r)) continue;
+        memmove(r, r + REC_SIZE, (n - i - 1) * REC_SIZE);
+        n--, i--;
+    }
+    // An added car whose garage unlock is marked Is_DLC is granted again on every load
     for (int i = 0; i < n; i++)
     {
         BYTE* r = recs + i * REC_SIZE;
@@ -208,24 +355,41 @@ static void Load(Handler game, BYTE* buf, DWORD arg)
     game(buf, arg);
     memcpy(buf + OFS_COUNT, original, sizeof original);
 
+    typedef int(__cdecl* AddFn)(void*, DWORD, BYTE*);
     int added = 0, full = 0;
-    for (Rec& r : past)
+    for (Rec& r : e.past)
     {
+        if (!renumber(r.data())) continue;
         if (InGarage(r.data())) { doubles++; continue; }
-        if (((int(__cdecl*)(void*, DWORD, BYTE*))FN_ADD_RECORD)(nullptr, GARAGE_LIST, r.data())) added++;
+        if (((AddFn)FN_ADD_RECORD)(nullptr, GARAGE_LIST, r.data())) added++;
         else full++;
     }
+    int past = added;
+    for (Away a : e.away)
+    {
+        Away now = a;
+        if (!Renumber(now)) { g_Away.push_back(a); continue; }
+        if (InGarage(now.rec.data())) { doubles++; continue; }
+        DWORD rec = 0;
+        if (!((AddFn)FN_ADD_RECORD)(&rec, GARAGE_LIST, now.rec.data())) { g_Away.push_back(a); continue; }   // full: next time
+        if (rec) PutInPlace(rec);
+        added++, back++;
+    }
     if (added || full || doubles)
-        Log("garage: %d DLC / added cars loaded, %d of them past the %d of the save%s", n + added, added, IN_SAVE,
+        Log("garage: %d DLC / added cars loaded, %d of them past the %d of the save%s", n + added, past, IN_SAVE,
             doubles ? ", cars granted twice removed" : "");
+    if (moved) Log("garage: the order of the added cars has changed since this save: %d found again by name", moved);
+    if (back) Log("garage: %d cars are back, their mod is installed again", back);
+    if (!g_Away.empty())
+        Log("garage: %u cars aren't installed (or the garage is full): kept for this save until they can come back", (unsigned)g_Away.size());
     if (full) Log("garage: WARNING: no room in the garage for %d more", full);
 }
 
 static Handler g_Game[4];
 static void __cdecl Save0(BYTE* b, DWORD a) { Save(g_Game[0], b, a); }
-static void __cdecl Load0(BYTE* b, DWORD a) { Load(g_Game[1], b, a); }
+static void __cdecl Load0(BYTE* b, DWORD a) { Load(g_Game[1], b, a, false); }
 static void __cdecl Save1(BYTE* b, DWORD a) { Save(g_Game[2], b, a); }
-static void __cdecl Load1(BYTE* b, DWORD a) { Load(g_Game[3], b, a); }
+static void __cdecl Load1(BYTE* b, DWORD a) { Load(g_Game[3], b, a, true); }
 
 // ---- sr3save_XX.garage ---------------------------------------------------------------------------------
 // ISteamRemoteStorage as the game calls it: +0 FileWrite, +4 GetFileSize, +8 FileRead, +0xC FileExists
@@ -276,11 +440,23 @@ static bool ParseRecord(const char* hex, Rec& r)
     return RecCustomLen(r.data()) <= 0x39 && RecSlot(r.data()) >= FIRST_DLC_SLOT;
 }
 
-// false: the text isn't the file of that save
-static bool ParseFile(const std::string& text, const std::string& id, Recs& out)
+static std::string Hex(const Rec& r)
 {
+    std::string s;
+    for (BYTE b : r)
+    {
+        s += "0123456789ABCDEF"[b >> 4];
+        s += "0123456789ABCDEF"[b & 15];
+    }
+    return s;
+}
+
+// false: the text isn't the file of that save
+static bool ParseFile(const std::string& text, const std::string& id, Extra& out)
+{
+    const size_t HEX = REC_SIZE * 2;
     bool ours = false;
-    out.clear();
+    out = Extra{};
     for (size_t at = 0; at < text.size();)
     {
         size_t end = text.find_first_of("\r\n", at);
@@ -290,9 +466,17 @@ static bool ParseFile(const std::string& text, const std::string& id, Recs& out)
         if (_stricmp(line.c_str(), id.c_str()) == 0) ours = true;
         Rec r{};
         if (line.size() == 4 + REC_SIZE * 2 && line.compare(0, 4, "rec=") == 0 && ParseRecord(line.c_str() + 4, r))
-            out.push_back(r);
+            out.past.push_back(r);
+        unsigned slot, variant, car, name;
+        Away a{};
+        if (sscanf(line.c_str(), "gang=%u:%8x", &slot, &car) == 2 && slot < 3) out.gang.car[slot] = car;
+        if (sscanf(line.c_str(), "name=%4x:%4x:%8x:%8x", &slot, &variant, &car, &name) == 4)
+            out.names.push_back({(WORD)slot, (WORD)variant, car, name});
+        else if (line.size() > 5 + HEX && line.compare(0, 5, "away=") == 0 && ParseRecord(line.c_str() + 5, a.rec)
+                 && sscanf(line.c_str() + 5 + HEX, ":%8lx:%8lx:%8lx", &a.car, &a.variant, &a.shown) == 3)
+            out.away.push_back(a);
     }
-    if (!ours) out.clear();
+    if (!ours) out = Extra{};
     return ours;
 }
 
@@ -303,28 +487,39 @@ static void __cdecl SaveFileWritten(const BYTE* job, int result)
     int slot = *(const int*)(job + JOB_SLOT);
     const BYTE* data = *(const BYTE* const*)(job + JOB_BUFFER);
     if (!data || slot < 0 || slot > 99) return;
-    Recs past = Recall(data);
+    Extra e = Recall(data);
+    bool empty = e.past.empty() && e.names.empty() && e.away.empty() && !(e.gang.car[0] | e.gang.car[1] | e.gang.car[2]);
     char name[32];
     FileName(name, slot);
     Storage st;
-    if (past.empty() && !st.Exists(name)) return;     // an older file is emptied, but none is made for nothing
-    char head[256];
-    _snprintf(head, sizeof head, "; LimitAdjuster.asi: the DLC / added garage cars of sr3save_%.2i.sr3s_pc past the %d it has room for.\n"
-              "; Keep it together with that save.\n", slot, IN_SAVE);
+    if (empty && !st.Exists(name)) return;            // an older file is emptied, but none is made for nothing
+    char head[400];
+    _snprintf(head, sizeof head, "; LimitAdjuster.asi: the DLC / added garage cars of sr3save_%.2i.sr3s_pc past the %d it has room for,\n"
+              "; the names of its added cars and gang vehicles, and cars whose mod isn't installed. Keep it together with that save.\n", slot, IN_SAVE);
     std::string text = head + SaveId(data, SAVE_FILE_SIZE) + "\n";
-    for (const Rec& r : past)
+    for (const Rec& r : e.past) text += "rec=" + Hex(r) + "\n";
+    char line[64];
+    for (const Name& n : e.names)
     {
-        text += "rec=";
-        for (BYTE b : r)
-        {
-            text += "0123456789ABCDEF"[b >> 4];
-            text += "0123456789ABCDEF"[b & 15];
-        }
-        text += "\n";
+        _snprintf(line, sizeof line, "name=%04X:%04X:%08lX:%08lX\n", n.slot, n.variant, n.car, n.name);
+        text += line;
     }
+    for (int i = 0; i < 3; i++)
+    {
+        if (!e.gang.car[i]) continue;
+        _snprintf(line, sizeof line, "gang=%d:%08lX\n", i, e.gang.car[i]);
+        text += line;
+    }
+    for (const Away& a : e.away)
+    {
+        _snprintf(line, sizeof line, ":%08lX:%08lX:%08lX\n", a.car, a.variant, a.shown);
+        text += "away=" + Hex(a.rec) + line;
+    }
+    unsigned past = (unsigned)e.past.size(), away = (unsigned)e.away.size();
     bool ok = st.rs && st.Write(name, text);
-    if (!ok) Log("garage: WARNING: %s could not be written, %u cars won't be in this save", name, (unsigned)past.size());
-    else if (!past.empty()) Log("garage: %d DLC / added cars saved, %u of them in %s", IN_SAVE + (int)past.size(), (unsigned)past.size(), name);
+    if (!ok) Log("garage: WARNING: %s could not be written, %u cars won't be in this save", name, past + away);
+    else if (past) Log("garage: %d DLC / added cars saved, %u of them in %s", IN_SAVE + (int)past, past, name);
+    if (ok && away) Log("garage: %u cars that aren't installed kept in %s", away, name);
 }
 
 static DWORD g_WriteCall, g_ReadCall;
@@ -348,25 +543,35 @@ static DWORD __cdecl ReadSave(BYTE** out, int* entry, int* size, void* alloc)   
     DWORD r = ((DWORD(__cdecl*)(BYTE**, int*, int*, void*))g_ReadCall)(out, entry, size, alloc);
     if (r != 0xFFFFFFFF || !*out || *size < (int)SAVE_FILE_SIZE) return r;
     const BYTE* data = *out;
-    Recs past;
+    Extra e{};
     int count = *(const int*)(data + OFS_COUNT);
-    if (count == IN_SAVE)
+    std::string id = SaveId(data, *size);
+    Storage st;
+    char name[32];
+    FileName(name, *entry);
+    bool found = ParseFile(st.Read(name), id, e), other = !found && st.Exists(name);
+    for (int s = 0; s < SAVE_SLOTS && !found; s++)
     {
-        std::string id = SaveId(data, *size);
-        Storage st;
-        char name[32];
-        FileName(name, *entry);
-        bool found = ParseFile(st.Read(name), id, past), other = !found && st.Exists(name);
-        for (int s = 0; s < SAVE_SLOTS && !found; s++)
-        {
-            FileName(name, s);
-            found = s != *entry && ParseFile(st.Read(name), id, past);
-        }
-        if (!found && other)
-            Log("garage: sr3save_%.2i.garage belongs to another save: only the %d DLC / added cars in the save are loaded", *entry, IN_SAVE);
+        FileName(name, s);
+        found = s != *entry && ParseFile(st.Read(name), id, e);
     }
-    Remember(data, past);
+    if (!found && other && count > 0)
+        Log("garage: sr3save_%.2i.garage belongs to another save: only the %d DLC / added cars in the save are loaded, by number",
+            *entry, count < IN_SAVE ? count : IN_SAVE);
+    Remember(data, std::move(e));
     return r;
+}
+
+static DWORD g_ClearCall;
+static void __cdecl ForgetAway() { g_Away.clear(); }
+static void __declspec(naked) ClearStub()             // FUN_005F61E0, fastcall
+{
+    __asm {
+        pushad
+        call ForgetAway
+        popad
+        jmp dword ptr [g_ClearCall]
+    }
 }
 
 // ---- install -------------------------------------------------------------------------------------------
@@ -387,15 +592,17 @@ void InstallGarage()
     // another plugin may have redirected these calls: it stays in between
     g_WriteCall = CallTarget(CALL_WRITE);
     g_ReadCall = CallTarget(CALL_READ);
-    if (!g_WriteCall || !g_ReadCall)
+    g_ClearCall = CallTarget(CALL_CLEAR);
+    if (!g_WriteCall || !g_ReadCall || !g_ClearCall)
     {
-        Log("  garage: no call at 0x%08X / 0x%08X -- unknown build or another mod, NOT patched", CALL_WRITE, CALL_READ);
+        Log("  garage: no call at 0x%08X / 0x%08X / 0x%08X -- unknown build or another mod, NOT patched", CALL_WRITE, CALL_READ, CALL_CLEAR);
         return;
     }
     void* const ours[4] = {(void*)Save0, (void*)Load0, (void*)Save1, (void*)Load1};
     for (int i = 0; i < 4; i++) g_Game[i] = (Handler)HANDLERS[i];
     WriteCall(CALL_WRITE, (const void*)WriteStub);
     WriteCall(CALL_READ, (const void*)ReadSave);
+    WriteCall(CALL_CLEAR, (const void*)ClearStub);
     WriteCode(SECTION, ours, sizeof ours);
-    Log("  DLC / added cars kept in the garage: %d -> all", IN_SAVE);
+    Log("  DLC / added cars kept in the garage: %d -> all, added cars found by name", IN_SAVE);
 }

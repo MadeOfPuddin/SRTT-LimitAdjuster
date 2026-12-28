@@ -1,9 +1,13 @@
 // content_icons.cpp -- [Content] ContentSymbols, AddedItemIcons, DlcIcons: symbols in the game's menus: clothing stores +
-// wardrobe, garage, phone vehicle list, hair, weapon store / cache, rim grid. A plus on what mods add, the game's fleur on DLC.
+// wardrobe, garage, phone vehicle list, hair, weapon store / cache, rim grid, taunts + compliments, gang customization. A plus on what mods add, the game's fleur on DLC.
 //
 // What counts as added: names in the tables the game loads (merged) that the game's own base and DLC tables don't have;
 // the Packfile Loader reports them (SrttLimits_Names). Changed vanilla entries are not marked. Rims: icons of the components
 // that the merged vehicle_wheel_groups offer and the game's don't.
+// Taunts and compliments: rows of customizable_action.xtbl after the game's own ones, where the loader puts new rows. The
+// script's id is the row number within its kind (FUN_00833BF0). The DLCs have none.
+// Gang customization: styles, looks and signs the same way (character_customization_categories.xtbl, character.xtbl,
+// gang_customization.xtbl); of styles and looks the DLCs' rows come after all base ones. Vehicles: by name, as in the garage.
 // DLC: the game marks clothing and garage rows itself. Phone vehicles, hair and weapons don't get its DLC flag; here it is
 // looked up (weapons: the loader's "dlc weapons" list).
 //
@@ -51,7 +55,13 @@ static const DWORD ADDR_HAIR = 0x05707DE0, ADDR_HAIR_COUNT = 0x05707DE4;        
 static const DWORD ADDR_WEAPON_CATS = 0x01304A88;        // char*[9]
 static const DWORD ADDR_STORE_WEAPONS = 0x056D5BB0, ADDR_CACHE_WEAPONS = 0x056D55C8;   // info*[cat * 20 + id]: +0 name
 
-enum Kind { K_CLOTHING = 1, K_OUTFIT, K_GARAGE, K_PHONE, K_WEAPON, K_HAIR, K_RIM, K_END };
+enum Kind { K_CLOTHING = 1, K_OUTFIT, K_GARAGE, K_PHONE, K_WEAPON, K_HAIR, K_RIM, K_TAUNT, K_COMPLIMENT, K_STYLE, K_LOOK, K_SIGN, K_GANGCAR, K_END };
+static const int OWN_TAUNTS = 26, OWN_COMPLIMENTS = 30;      // in the game's customizable_action.xtbl
+static const int OWN_STYLES = 16, OWN_LOOKS = 382, OWN_SIGNS = 56;     // in the game's base tables
+static const DWORD BASE_STYLES = 0x05EA4114, BASE_LOOKS = 0x05EA410C;   // loaded from the base tables, added ones too
+static const DWORD SIGN_ORDER = 0x05708148, SIGN_COUNT = 0x05708986;   // int[]: table row of each row in the menu; byte
+static const DWORD GANG_GROUPS = 0x0570897C, GANG_GROUP_COUNT = 0x05708985;    // 0x14 each: info*[], number, +8 locked; byte
+static const DWORD GANG_ORDER_GROUP = 0x05708048, GANG_ORDER_CAR = 0x05707F48;  // char[]: group and car of each row, sorted
 static std::unordered_set<DWORD> g_Items, g_Outfits, g_Vehicles, g_Weapons, g_Rims;
 static std::unordered_set<DWORD> g_DlcWeapons;           // the game's own
 enum ListMode { M_ALL, M_GAME, M_OFF };
@@ -95,6 +105,13 @@ static bool HasName(const std::unordered_set<DWORD>& set, const char* name) { re
 
 enum What { W_GAME, W_ADDED, W_DLC };      // W_DLC only where the game's own list doesn't get the DLC flag
 
+static int CarOf(BYTE* info)
+{
+    if (!info) return W_GAME;
+    if (g_Vehicles.count(*(DWORD*)(info + 0x18))) return W_ADDED;
+    return *(BYTE*)(info + 0x1C) != 0xFF ? W_DLC : W_GAME;      // what the garage list gets as is_dlc (FUN_005F9FC0)
+}
+
 static int CarIn(DWORD list, DWORD countAddr, int id)
 {
     // the engine hands the row to the script BEFORE it raises the count (FUN_005F9FC0, FUN_0083CC20), so while the
@@ -102,9 +119,27 @@ static int CarIn(DWORD list, DWORD countAddr, int id)
     if (id < 0 || id > *(int*)countAddr) return W_GAME;
     BYTE* rec = ((BYTE**)list)[id];
     BYTE* info = rec ? VehicleByType(*(WORD*)(rec + 0x0E)) : nullptr;
-    if (!info) return W_GAME;
-    if (g_Vehicles.count(*(DWORD*)(info + 0x18))) return W_ADDED;
-    return *(BYTE*)(info + 0x1C) != 0xFF ? W_DLC : W_GAME;      // what the garage list gets as is_dlc (FUN_005F9FC0)
+    return CarOf(info);
+}
+
+static int TableRow(int id, int own, DWORD baseCount)
+{
+    if (id < own) return W_GAME;
+    return id < *(int*)baseCount ? W_ADDED : W_DLC;
+}
+
+// a row of the gang vehicle menu, which leaves out locked groups (FUN_00838710, FUN_00839630)
+static BYTE* GangCar(int id)
+{
+    BYTE* groups = *(BYTE**)GANG_GROUPS;
+    int all = 0;
+    for (int g = 0; g < *(BYTE*)GANG_GROUP_COUNT; g++) all += *(int*)(groups + g * 0x14 + 4);
+    for (int i = 0, row = 0; i < all; i++)
+    {
+        BYTE* group = groups + ((char*)GANG_ORDER_GROUP)[i] * 0x14;
+        if (group[8] != 1 && row++ == id) return (*(BYTE***)group)[((char*)GANG_ORDER_CAR)[i]];
+    }
+    return nullptr;
 }
 
 static int Classify(int kind, double value, const char* category, bool cache)
@@ -154,6 +189,12 @@ static int Classify(int kind, double value, const char* category, bool cache)
             return *(BYTE*)(list[id] + 0x78) != 0xFF ? W_DLC : W_GAME;
         }
         case K_RIM: return g_Rims.count((DWORD)(__int64)value) ? W_ADDED : W_GAME;    // image name hash, signed or not
+        case K_TAUNT: return id >= OWN_TAUNTS ? W_ADDED : W_GAME;
+        case K_COMPLIMENT: return id >= OWN_COMPLIMENTS ? W_ADDED : W_GAME;
+        case K_STYLE: return TableRow(id, OWN_STYLES, BASE_STYLES);
+        case K_LOOK: return TableRow(id, OWN_LOOKS, BASE_LOOKS);
+        case K_SIGN: return id >= 0 && id < *(BYTE*)SIGN_COUNT && ((int*)SIGN_ORDER)[id] >= OWN_SIGNS ? W_ADDED : W_GAME;
+        case K_GANGCAR: return CarOf(GangCar(id));
         }
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
@@ -186,7 +227,8 @@ static int __cdecl LuaSymbol(void* L)
     static bool logged[K_END][2];                 // the first row of each kind and symbol goes to the log
     if ((symbol == S_PLUS || symbol == S_DLC) && !logged[kind][symbol == S_DLC])
     {
-        static const char* NAMES[] = {"", "clothing", "outfits", "garage", "phone vehicles", "weapons", "hair", "rims"};
+        static const char* NAMES[] = {"", "clothing", "outfits", "garage", "phone vehicles", "weapons", "hair", "rims", "taunts", "compliments", "gang styles",
+                                      "gang members", "gang signs", "gang vehicles"};
         logged[kind][symbol == S_DLC] = true;
         Log("added items: marked in the menus: %s%s", NAMES[kind], symbol == S_DLC ? " (DLC)" : "");
     }
@@ -265,6 +307,12 @@ static bool PatchScript(const std::string& in, std::string& out, const char*& wh
         {"phone vehicles", "cell_phone_garage_populate", "Garage_list_data[idx]", "4, vehicle_index"},
         {"hair", "store_character_hair_item_add", "item", "6, hair_item"},
         {"rims", "store_vehicle_populate_rim_grid", "item", "7, image_crc"},
+        {"taunts", "store_character_movement_add_item", "item",
+         "item.anim_grp == \"taunt_style\" and 8 or item.anim_grp == \"compliment_style\" and 9 or 0, id"},
+        {"gang", "store_gang_category_add", "new_item", "10, id"},
+        {"gang", "store_gang_character_add", "new_item", "11, id"},
+        {"gang", "store_gang_sign_add", "new_item", "12, new_item.id"},
+        {"gang", "store_gang_vehicle_add", "new_item", "13, new_item.id"},
     };
     out = in;
     what = nullptr;
@@ -360,6 +408,9 @@ extern "C" __declspec(dllexport) int __cdecl OfflineSymbol(int mode, int plus, i
     g_Mode = mode; g_Plus = plus != 0; g_Dlc = dlc != 0;
     return SymbolFor(kind, what);
 }
+
+// Offline test: class (enum What) of a menu row
+extern "C" __declspec(dllexport) int __cdecl OfflineClass(int kind, int id) { return Classify(kind, id, nullptr, false); }
 
 // Offline test: patches a script file as the game would get it. -> 1 patched, 0 left as it is
 extern "C" __declspec(dllexport) int __cdecl OfflineAddedPatch(const char* inPath, const char* outPath)

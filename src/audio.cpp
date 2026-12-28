@@ -1,4 +1,5 @@
-// audio.cpp -- sound banks, radio cue table, Mixtape track list + names, sounds per media bank, media bank size
+// audio.cpp -- sound banks, radio cue table, Mixtape track list + names, sounds per media bank, media bank size,
+// lines and recordings per player voice
 //
 // SOUND BANKS: AUDIOLIB_MAX_SOUNDBANKS (vanilla 0x223 = 547) = audio_banks.xtbl entries (base +
 //   DLC + mods); when full FUN_0048B730 prints "Bump AUDIOLIB_MAX_SOUNDBANKS!" and drops the bank.
@@ -237,7 +238,7 @@ static bool NamesUsage(DWORD& used, DWORD& cap) { used = Read32(NAMES + 0x44); c
 // distinct <Cue>s of the stations in radio_stations.xtbl (another plugin
 // can ask for more of them before radio init) and the <Track>s of the Mixtape list.
 // The ini values stay the floor (other runtime additions).
-static const DWORD CUE_MAX = 0xFFF0, TRACK_MAX = 8192;
+static const DWORD CUE_MAX = 0x7FFF, TRACK_MAX = 8192;
 static BYTE* g_CueTable;
 static BYTE* g_TrackTable;
 static DWORD CueCap() { return Read32(CUE_LIMIT); }
@@ -294,7 +295,7 @@ static void InstallRadio()
     DWORD cues = (DWORD)IniInt("Audio", "RadioCues", 2048);
     DWORD tracks = (DWORD)IniInt("Audio", "MixtapeTracks", 512);
     DWORD names = (DWORD)IniInt("Audio", "MixtapeNamesKB", 16) * 1024;
-    if (cues > CUE_MAX) cues = CUE_MAX;           // stations keep u16 cue indexes
+    if (cues > CUE_MAX) cues = CUE_MAX;           // cue indexes are signed 16 bit (FUN_0055CC60 refuses negatives)
     if (tracks > TRACK_MAX) tracks = TRACK_MAX;
     if (names > NAMES_MAX) names = NAMES_MAX;
 
@@ -547,10 +548,110 @@ static void InstallMediaSectors()
     AddAuto("media bank sectors", MediaSectorsGrow, MediaSectorsCap, MEDIA_SECTORS);
 }
 
+// ---- lines and recordings per player voice ------------------------------------------------
+// A character that talks needs two files: the line map voc_<name>.lm_pc (which recordings a line has) and the media bank
+// voc_<name>_media. Both go into slots, five kinds of them: 12-byte records at 0x012F8DF4 {u32 bytes for the line map's
+// entries, s16 recordings, s16 lines, s8 slots, s8 kind}; the first is the player's: 34200, 1950, 1350, 2 slots.
+// FUN_0070A5D0 allocates the slots once. A bank with more recordings is rejected whole (FUN_00489FC0), lines past the
+// room are left out without a message (FUN_00495D30). The unmodded game has up to 1893 recordings.
+// - The tables come from the pool 0x0491E528 "persona voice", 0xFDC00 bytes (set up by the call 0x0070A7A8). It gets a
+//   buffer of its own with room for the raise. One more recording costs 0x10 + 0x14 per slot, one more line 0x10 per slot.
+// - The entries of a line take 1 byte (2 with several recordings) + 6 per recording: 4096 with one each fit in the 34200.
+// - The line map is read whole into one buffer (0x06538300, allocated by FUN_00495A00 unless there is one) and must be
+//   smaller than it: 0x11800 bytes, set at 0x00553AA1. A line takes 0x10 bytes there and each of its recordings too.
+static const DWORD VOICE_REC = 0x012F8DF4, VOICE_POOL = 0x0491E528, VOICE_POOL_OLD = 0xFDC00;
+static const DWORD CALL_VOICE_POOL = 0x0070A7A8, FN_SUB_POOL = 0x00DB1440;
+static const DWORD LINE_MAP_BUF = 0x06538300, OP_LINE_MAP = 0x00553AA1, LINE_MAP_OLD = 0x11800;
+static const DWORD PLAYER_VOICE = 0x0490C718;           // +0x9C.. media slots, +0xD8 line slots, +0xDC number, +0xE0 ready
+static const DWORD VOICE_LINES = 4096, VOICE_SOUNDS = 4096, LINE_MAP_SIZE = 0x24000;
+static const DWORD VOICE_POOL_SPARE = 0x40000;          // the persona tables are in the pool too; the game leaves 4 KB free
+static BYTE* g_VoicePool;
+static DWORD g_VoicePoolSize;
+
+// replaces a thiscall that takes the buffer from another pool; +0x90 = set buffer, size, name, alignment, flag
+static void __fastcall HookVoicePool(DWORD* pool, void*, void*, DWORD, const char* name, DWORD align, DWORD flag)
+{
+    typedef void(__thiscall* InitFn)(void*, void*, DWORD, const char*, DWORD, DWORD);
+    ((InitFn)Read32(*pool + 0x90))(pool, g_VoicePool, g_VoicePoolSize, name, align, flag);
+}
+
+static bool VoicePoolUsage(DWORD& used, DWORD& cap)
+{
+    used = Read32(VOICE_POOL + 0x44);
+    cap = Read32(VOICE_POOL + 0x3C);
+    return used != 0;
+}
+// the fullest of the player's slots
+static bool VoiceSoundUsage(DWORD& used, DWORD& cap)
+{
+    if (!Read8(PLAYER_VOICE + 0xE0)) return false;
+    used = 0;
+    cap = Read32(PLAYER_VOICE + 0xA4);
+    for (DWORD i = 0; i < Read32(PLAYER_VOICE + 8); i++)
+    {
+        DWORD n = *(WORD*)(Read32(PLAYER_VOICE + 0xA0) + i * 0x40 + 0x18);
+        if (n > used) used = n;
+    }
+    return used != 0;
+}
+static bool VoiceLineUsage(DWORD& used, DWORD& cap)
+{
+    if (!Read8(PLAYER_VOICE + 0xE0)) return false;
+    used = cap = 0;
+    for (DWORD i = 0; i < Read32(PLAYER_VOICE + 0xDC); i++)
+    {
+        DWORD slot = Read32(PLAYER_VOICE + 0xD8) + i * 0x20, map = Read32(slot);
+        if (Read32(slot + 0x10) != 3) continue;         // 3 = loaded
+        cap = *(WORD*)(map + 4);
+        const WORD* next = (const WORD*)Read32(map + 0xC);
+        DWORD free = 0;
+        for (WORD n = *(WORD*)(map + 0x18); n < cap && free < cap; n = next[n]) free++;
+        if (cap - free > used) used = cap - free;
+    }
+    return used != 0;
+}
+
+static void InstallVoices()
+{
+    static const BYTE RECORD[10] = {0x98, 0x85, 0, 0, 0x9E, 0x07, 0x46, 0x05, 2, 0};
+    static const BYTE LINE_MAP[8] = {0xC7, 0x44, 0x24, 0x34, 0x00, 0x18, 0x01, 0x00};
+    if (!Matches(VOICE_REC, RECORD, sizeof RECORD) || !Matches(OP_LINE_MAP, LINE_MAP, sizeof LINE_MAP)
+        || Read8(CALL_VOICE_POOL - 0xF) != 0x68 || Read32(CALL_VOICE_POOL - 0xE) != VOICE_POOL_OLD
+        || CallTarget(CALL_VOICE_POOL) != FN_SUB_POOL || Read32(LINE_MAP_BUF) || Read32(VOICE_POOL + 0x44))
+    {
+        Log("  player voices: unexpected code -- NOT raised");
+        return;
+    }
+    const DWORD slots = RECORD[8];
+    g_VoicePoolSize = (VOICE_POOL_OLD + (VOICE_SOUNDS - 1950) * (0x10 + 0x14 * slots) + (VOICE_LINES - 1350) * 0x10 * slots
+                       + VOICE_POOL_SPARE + 0xFFF) & ~0xFFFu;
+    BYTE* lineMap = (BYTE*)VirtualAlloc(nullptr, LINE_MAP_SIZE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    g_VoicePool = (BYTE*)VirtualAlloc(nullptr, g_VoicePoolSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!lineMap || !g_VoicePool)
+    {
+        if (lineMap) VirtualFree(lineMap, 0, MEM_RELEASE);
+        if (g_VoicePool) VirtualFree(g_VoicePool, 0, MEM_RELEASE);
+        Log("  player voices: no memory -- NOT raised");
+        return;
+    }
+    *(DWORD*)LINE_MAP_BUF = (DWORD)lineMap;
+    Write32(OP_LINE_MAP + 4, LINE_MAP_SIZE);
+    const int rel = (int)((DWORD)HookVoicePool - (CALL_VOICE_POOL + 5));
+    WriteCode(CALL_VOICE_POOL + 1, &rel, 4);
+    const WORD room[2] = {(WORD)VOICE_SOUNDS, (WORD)VOICE_LINES};
+    WriteCode(VOICE_REC + 4, room, 4);
+    Log("  player voices: lines 1350 -> %u, recordings 1950 -> %u (voice pool %u -> %u KB, line maps %u -> %u KB)", VOICE_LINES,
+        VOICE_SOUNDS, VOICE_POOL_OLD / 1024, g_VoicePoolSize / 1024, LINE_MAP_OLD / 1024, LINE_MAP_SIZE / 1024);
+    AddUsage("player voice lines", VoiceLineUsage);
+    AddUsage("player voice recordings", VoiceSoundUsage);
+    AddUsage("voice pool", VoicePoolUsage, true, WARN_FULL);
+}
+
 void InstallAudio()
 {
     InstallSoundBanks();
     InstallRadio();
     InstallStreamMedia();
     InstallMediaSectors();
+    InstallVoices();
 }

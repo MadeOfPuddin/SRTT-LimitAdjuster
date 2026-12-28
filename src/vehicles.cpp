@@ -8,7 +8,7 @@
 // the new slots are initialised like the static constructor 0x0100D510 does for the old table
 // (that one and the old table are left alone -- Steam CEG), then the new table is passed on.
 // 256 is the maximum: slots are u16 everywhere, but FUN_00ACD530 collects at most 132 added
-// names per pass (stack buffer), so slots past 252 can't be filled anyway.
+// names per pass (stack buffer), so slots past 252 can't be filled anyway: content_vehicles.cpp takes at most 132.
 // content_vehicles.cpp reads the slot count from the bound at 0x00AC0976.
 // [Auto] "vehicles" (2026-10-12): the loader counts the slots the cars take (max(121, 104 + DLC
 // cars) + main cars past the vanilla 104); the bounds grow up to 256 before the table is set.
@@ -215,64 +215,197 @@ static void InstallVehicleComponents()
 // FUN_005D42D0 (PC branch, platform 0): every streamed vehicle container (cpu + gpu + 0x80 per prim) must fit ONE
 // slot of the "Vehicle slots" allocator (20 x {cpu 2 MB, gpu 0}); FUN_00DDB4F0 -> FUN_00DDAF50 finds none for a bigger
 // one and returns 0 silently -> the stream fails and the vehicle object is deleted ~10-20 ms after spawning (seen
-// with 107,273 + 2,013,440 bytes). The slot size is esi = 0x200000 (0x005D5347), which ALSO sizes the 25
-// "Character slots" GPU (entry {0x14000, esi, 25}, the layout-5 split 25 x esi at 0x005D56ED); totals: vehicles
-// [esp+0x10] = 0x2800000 (0x005D535E, 20 x), character GPU eax = 0x3200000 (0x005D5351, 25 x); tuning shop "Vehicle
-// Fully Cust slots" esi = 0x400000 total / eax = 0x200000 per slot (0x005D58E8 / 0x005D58ED). All five imm32s follow
-// [Vehicles] VehicleSlotKB (master blocks are CRT allocations sized from them). Not in CEG windows (checked 10-15).
-static const DWORD VS_SLOT = 0x005D5347, VS_CHAR_GPU = 0x005D5351, VS_VEH_TOTAL = 0x005D535E;
+// with 107,273 + 2,013,440 bytes). The size comes from esi = 0x200000 (0x005D5347), which ALSO sizes the 25 "Character
+// slots"; "mov [esp+0x30], esi" (0x005D5366) passes it to the vehicles, so a stub there gives them a size of their own
+// and esi stays with the characters. Total [esp+0x10] = 0x2800000 (0x005D535E, 20 x); tuning shop "Vehicle Fully Cust
+// slots" esi = 0x400000 total / eax = 0x200000 per slot (0x005D58E8 / 0x005D58ED). The blocks are CRT allocations sized
+// from these. Not in CEG windows. Default = the game's size: every MB more costs 22 MB.
+static const DWORD VS_PASS = 0x005D5366, VS_PASS_BACK = 0x005D5372, VS_VEH_TOTAL = 0x005D535E;
 static const DWORD VS_FC_TOTAL = 0x005D58E8, VS_FC_SLOT = 0x005D58ED;
-static const BYTE BYTES_VS_SLOT[] = {0xBE, 0x00, 0x00, 0x20, 0x00};                          // mov esi, 0x200000
-static const BYTE BYTES_VS_CHAR_GPU[] = {0xB8, 0x00, 0x00, 0x20, 0x03};                      // mov eax, 0x3200000
+static const BYTE BYTES_VS_PASS[] = {0x89, 0x74, 0x24, 0x30, 0xC7, 0x44, 0x24, 0x2C, 0x00, 0x00, 0x30, 0x00};  // mov [esp+0x30], esi; mov [esp+0x2C], 0x300000
 static const BYTE BYTES_VS_VEH_TOTAL[] = {0xC7, 0x44, 0x24, 0x10, 0x00, 0x00, 0x80, 0x02};   // mov [esp+0x10], 0x2800000
 static const BYTE BYTES_VS_FC_TOTAL[] = {0xBE, 0x00, 0x00, 0x40, 0x00};                      // mov esi, 0x400000
 static const BYTE BYTES_VS_FC_SLOT[] = {0xB8, 0x00, 0x00, 0x20, 0x00};                       // mov eax, 0x200000
 static const DWORD VS_OLD = 0x200000, VS_MAX = 0x800000;
+static DWORD g_VehSlot = VS_OLD;
+
+static void __declspec(naked) VehSlotPass()
+{
+    __asm
+    {
+        push eax
+        mov eax, g_VehSlot
+        mov [esp + 0x34], eax
+        pop eax
+        mov dword ptr [esp + 0x2C], 0x300000
+        push VS_PASS_BACK
+        ret
+    }
+}
 
 static void VsWrite(DWORD s)
 {
-    Write32(VS_SLOT + 1, s);
-    Write32(VS_CHAR_GPU + 1, 25 * s);
+    g_VehSlot = s;
     Write32(VS_VEH_TOTAL + 4, 20 * s);
     Write32(VS_FC_TOTAL + 1, 2 * s);
     Write32(VS_FC_SLOT + 1, s);
 }
-static DWORD VsRound(DWORD s)
+static DWORD SlotRound(DWORD s, DWORD lo, DWORD hi)
 {
-    if (s < VS_OLD) s = VS_OLD;
-    if (s > VS_MAX) s = VS_MAX;
+    if (s < lo) s = lo;
+    if (s > hi) s = hi;
     return (s + 0xFFFF) & ~0xFFFFu;
 }
-// [Auto] (bytes, from the loader: the biggest vehicle container's cpu + gpu + 0x80 per prim): FUN_005D42D0 runs from
-// FUN_005D3AC0 (0x005D3DB8) after that has set the component pools up -> same guard as VcGrow
-static DWORD VsCap() { return Read32(VS_SLOT + 1); }
+// a size in KB from the ini, 0 .. 1 GB
+static DWORD SlotIni(const char* section, const char* key, DWORD old)
+{
+    int kb = IniInt(section, key, (int)(old / 1024));
+    return kb < 0 ? 0 : kb > 0x100000 ? 0x40000000 : (DWORD)kb * 1024;
+}
+// [Auto] (bytes, from the loader: the biggest container's size): FUN_005D42D0 runs from FUN_005D3AC0 (0x005D3DB8) after
+// that has set the component pools up -> same guard as VcGrow
+static bool SlotsInUse() { return Read32(VC_CPU_POOL + 0x38) != 0; }
+static DWORD VsCap() { return g_VehSlot; }
 static DWORD VsGrow(DWORD want)
 {
-    DWORD cur = Read32(VS_SLOT + 1);
-    if (want <= cur || Read32(VC_CPU_POOL + 0x38) != 0) return cur;
-    VsWrite(VsRound(want));
-    return Read32(VS_SLOT + 1);
+    if (want > g_VehSlot && !SlotsInUse()) VsWrite(SlotRound(want, VS_OLD, VS_MAX));
+    return g_VehSlot;
 }
 
 static void InstallVehicleSlots()
 {
-    DWORD s = VsRound((DWORD)IniInt("Vehicles", "VehicleSlotKB", 3072) * 1024);
-    if (!Matches(VS_SLOT, BYTES_VS_SLOT, sizeof BYTES_VS_SLOT) || !Matches(VS_CHAR_GPU, BYTES_VS_CHAR_GPU, sizeof BYTES_VS_CHAR_GPU)
-        || !Matches(VS_VEH_TOTAL, BYTES_VS_VEH_TOTAL, sizeof BYTES_VS_VEH_TOTAL)
+    DWORD s = SlotRound(SlotIni("Vehicles", "VehicleSlotKB", VS_OLD), VS_OLD, VS_MAX);
+    if (!Matches(VS_PASS, BYTES_VS_PASS, sizeof BYTES_VS_PASS) || !Matches(VS_VEH_TOTAL, BYTES_VS_VEH_TOTAL, sizeof BYTES_VS_VEH_TOTAL)
         || !Matches(VS_FC_TOTAL, BYTES_VS_FC_TOTAL, sizeof BYTES_VS_FC_TOTAL) || !Matches(VS_FC_SLOT, BYTES_VS_FC_SLOT, sizeof BYTES_VS_FC_SLOT))
     {
         Log("  vehicle slots: unexpected bytes in FUN_005D42D0 -- left at %u KB", VS_OLD / 1024);
         return;
     }
+    WriteJmp(VS_PASS, VehSlotPass, sizeof BYTES_VS_PASS);
     AddAuto("vehicle slot", VsGrow, VsCap, VS_MAX);
     if (s == VS_OLD)
     {
-        Log("  vehicle slots: vanilla %u KB per vehicle (cpu + gpu)", VS_OLD / 1024);
+        Log("  vehicle slots: vanilla %u KB per vehicle (cpu + gpu), more when the mods need it", VS_OLD / 1024);
         return;
     }
     VsWrite(s);
-    Log("  vehicle slots: %u -> %u KB per vehicle (cpu + gpu; 20 slots %u MB, tuning shop 2 slots; character slot gpu follows: 25 x %u KB)",
-        VS_OLD / 1024, s / 1024, 20 * s / 0x100000, s / 1024);
+    Log("  vehicle slots: %u -> %u KB per vehicle (cpu + gpu; 20 slots %u MB, tuning shop 2 slots)", VS_OLD / 1024, s / 1024, 20 * s / 0x100000);
+}
+
+// ---- character stream slots ---------------------------------------------------------------
+// The same function. Container type 7 (a character as seen in the world) streams into one of 25 "Character slots" {cpu
+// 0x14000, gpu esi = 2 MB}: esi 0x005D5347, total eax 0x005D5351 (25 x); "Customization compositing" takes 25 x esi of the
+// same block (0x005D56ED). The game's biggest one has 1.03 MB.
+// Type 8 (<name>_high, close-up) streams into {cpu 0x9800, gpu 0x280000 = 2.5 MB}, the game's biggest one has 2.38 MB:
+//   "Character high res slots": 1, in the block of "coop_player gpu" (7 MB, or [Customization] CustSlotsGpuKB), 0x005D4F70
+//   "CS High Res slots": 4 for cutscenes (0x005D543B), taken off the "cutscene" memory in front of them (imul 0x005D545E).
+//     The block they share gets the difference on top through its last part, "effect preload" (0x005D5372), so that the
+//     cutscenes keep what they have.
+// Textures are gpu memory only; the cpu sizes stay (the game uses half of them).
+static const DWORD CH_SLOT = 0x005D5347, CH_TOTAL = 0x005D5351;
+static const DWORD HR_SLOT = 0x005D4F70, HR_POOL = 0x005D4F48, CS_SLOT = 0x005D543B, CS_OFF = 0x005D545E, CS_TOTAL = 0x005D5372;
+static const BYTE BYTES_CH_SLOT[] = {0xBE, 0x00, 0x00, 0x20, 0x00};                                                  // mov esi, 0x200000
+static const BYTE BYTES_CH_TOTAL[] = {0xB8, 0x00, 0x00, 0x20, 0x03};                                                 // mov eax, 0x3200000
+static const BYTE BYTES_HR_SLOT[] = {0xC7, 0x84, 0x24, 0x64, 0x02, 0x00, 0x00, 0x00, 0x00, 0x28, 0x00};              // mov [esp+0x264], 0x280000
+static const BYTE BYTES_CS_SLOT[] = {0xC7, 0x84, 0x24, 0x44, 0x02, 0x00, 0x00, 0x00, 0x00, 0x28, 0x00};              // mov [esp+0x244], 0x280000
+static const BYTE BYTES_CS_OFF[] = {0x69, 0xC9, 0x00, 0x00, 0x28, 0x00};                                             // imul ecx, ecx, 0x280000
+static const BYTE BYTES_CS_TOTAL[] = {0xC7, 0x44, 0x24, 0x18, 0x00, 0x00, 0xAF, 0x00};                               // mov [esp+0x18], 0xAF0000
+static const DWORD CH_OLD = 0x200000, CH_MAX = 0x800000, HR_OLD = 0x280000, HR_MAX = 0x1000000, CS_TOTAL_OLD = 0xAF0000;
+
+static DWORD ChCap() { return Read32(CH_SLOT + 1); }
+static void ChWrite(DWORD s)
+{
+    Write32(CH_SLOT + 1, s);
+    Write32(CH_TOTAL + 1, 25 * s);
+}
+static DWORD ChGrow(DWORD want)
+{
+    if (want > ChCap() && !SlotsInUse()) ChWrite(SlotRound(want, CH_OLD, CH_MAX));
+    return ChCap();
+}
+static DWORD HrCap() { return Read32(HR_SLOT + 7); }
+// the one outside cutscenes must fit the co-op player's block
+static DWORD HrRound(DWORD want)
+{
+    const DWORD pool = Read32(HR_POOL + 1) & ~0xFFFFu, s = SlotRound(want, HR_OLD, HR_MAX);
+    if (s <= pool) return s;
+    Log("  character close-ups: %u KB don't fit the %u KB of [Customization] CustSlotsGpuKB  WARNING", s / 1024, pool / 1024);
+    return pool > HR_OLD ? pool : HR_OLD;
+}
+static void HrWrite(DWORD s)
+{
+    Write32(HR_SLOT + 7, s);
+    Write32(CS_SLOT + 7, s);
+    Write32(CS_OFF + 2, s);
+    Write32(CS_TOTAL + 4, CS_TOTAL_OLD + 4 * (s - HR_OLD));
+}
+static DWORD HrGrow(DWORD want)
+{
+    if (want > HrCap() && !SlotsInUse()) HrWrite(HrRound(want));
+    return HrCap();
+}
+
+// after InstallSlots, which raises the co-op player's block
+void InstallCharacterSlots()
+{
+    if (!Matches(CH_SLOT, BYTES_CH_SLOT, sizeof BYTES_CH_SLOT) || !Matches(CH_TOTAL, BYTES_CH_TOTAL, sizeof BYTES_CH_TOTAL))
+        Log("  character slots: unexpected bytes in FUN_005D42D0 -- left at %u KB", CH_OLD / 1024);
+    else
+    {
+        AddAuto("character slot", ChGrow, ChCap, CH_MAX);
+        const DWORD s = SlotRound(SlotIni("Characters", "CharacterSlotKB", CH_OLD), CH_OLD, CH_MAX);
+        if (s != CH_OLD) ChWrite(s);
+        Log("  character slots: %u -> %u KB of textures and meshes per character (25 slots), more when the mods need it", CH_OLD / 1024, s / 1024);
+    }
+    if (!Matches(HR_SLOT, BYTES_HR_SLOT, sizeof BYTES_HR_SLOT) || !Matches(CS_SLOT, BYTES_CS_SLOT, sizeof BYTES_CS_SLOT)
+        || !Matches(CS_OFF, BYTES_CS_OFF, sizeof BYTES_CS_OFF) || !Matches(CS_TOTAL, BYTES_CS_TOTAL, sizeof BYTES_CS_TOTAL) || Read8(HR_POOL) != 0x68)
+        Log("  character close-ups: unexpected bytes in FUN_005D42D0 -- left at %u KB", HR_OLD / 1024);
+    else
+    {
+        AddAuto("character close-up", HrGrow, HrCap, HR_MAX);
+        const DWORD s = HrRound(SlotIni("Characters", "CharacterCloseupKB", HR_OLD));
+        if (s != HR_OLD) HrWrite(s);
+        Log("  character close-ups: %u -> %u KB per character (1 slot, 4 in cutscenes), more when the mods need it", HR_OLD / 1024, s / 1024);
+    }
+}
+
+// ---- memory of the vehicles' records ------------------------------------------------------
+// Two pools of fixed size (stack allocators: +0x38 buffer, +0x3C size, +0x44 used), both set up in FUN_005D3440:
+//   0x0489D3E8 "vehicle_info": the game's own cars (FUN_00ACD730) and the file lists of all cars, added ones too, as those
+//              are in the same vehicle_containers. 0x70000 bytes, CRT malloc (push 0x005D39B8, size stored at 0x005D39F3).
+//   0x0489CB10 "dlc": what every DLC table loads, cars included, and the added cars (FUN_00ACD980). 0x3D800 bytes out of
+//              the permanent heap (call 0x005D3759, size stored at 0x005D378F).
+// With 24 added cars both are over 90% full; a full one returns NULL, which the vehicle parser doesn't check everywhere.
+// So the 256 slots of the table need more: 2 MB and 4 MB; "dlc" gets a buffer of its own.
+static const DWORD VI_POOL = 0x0489D3E8, VI_PUSH = 0x005D39B8, VI_SIZE = 0x005D39F3, VI_OLD = 0x70000, VI_NEW = 0x200000;
+static const DWORD DLC_POOL = 0x0489CB10, DLC_CALL = 0x005D3759, DLC_SIZE = 0x005D378F, DLC_OLD = 0x3D800, DLC_NEW = 0x400000;
+static const DWORD FN_POOL_ALLOC = 0x00DB1640;
+static BYTE* g_DlcPool;
+
+static bool VehicleInfoUsage(DWORD& used, DWORD& cap) { return PoolUsage(VI_POOL, used, cap); }
+static bool DlcPoolUsage(DWORD& used, DWORD& cap) { return PoolUsage(DLC_POOL, used, cap); }
+static void* __fastcall HookDlcPoolAlloc(void*, void*, DWORD, DWORD, DWORD, DWORD) { return g_DlcPool; }    // for a thiscall
+
+static void InstallVehicleMemory()
+{
+    AddUsage("vehicle info memory", VehicleInfoUsage, true);
+    AddUsage("dlc + added car memory", DlcPoolUsage, true);
+    static const BYTE PUSH[] = {0x68, 0x00, 0x00, 0x07, 0x00}, SIZE[] = {0xC7, 0x05, 0x24, 0xD4, 0x89, 0x04, 0x00, 0x00, 0x07, 0x00};
+    static const BYTE DLC_STORE[] = {0xC7, 0x05, 0x4C, 0xCB, 0x89, 0x04, 0x00, 0xD8, 0x03, 0x00};
+    if (!Matches(VI_PUSH, PUSH, sizeof PUSH) || !Matches(VI_SIZE, SIZE, sizeof SIZE)
+        || !Matches(DLC_SIZE, DLC_STORE, sizeof DLC_STORE) || CallTarget(DLC_CALL) != FN_POOL_ALLOC || Read32(DLC_POOL + 0x38))
+    {
+        Log("  vehicle memory: unexpected code at 0x%08X..0x%08X -- NOT raised", DLC_CALL, VI_SIZE);
+        return;
+    }
+    g_DlcPool = (BYTE*)VirtualAlloc(nullptr, DLC_NEW, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!g_DlcPool) { Log("  vehicle memory: no memory -- NOT raised"); return; }
+    Write32(VI_PUSH + 1, VI_NEW);
+    Write32(VI_SIZE + 6, VI_NEW);
+    const int rel = (int)((DWORD)HookDlcPoolAlloc - (DLC_CALL + 5));
+    WriteCode(DLC_CALL + 1, &rel, 4);
+    Write32(DLC_SIZE + 6, DLC_NEW);
+    Log("  vehicle memory: vehicle info %u -> %u KB, dlc + added cars %u -> %u KB", VI_OLD / 1024, VI_NEW / 1024, DLC_OLD / 1024, DLC_NEW / 1024);
 }
 
 void InstallVehicles()
@@ -280,4 +413,5 @@ void InstallVehicles()
     InstallVehicleTable();
     InstallVehicleComponents();
     InstallVehicleSlots();
+    InstallVehicleMemory();
 }

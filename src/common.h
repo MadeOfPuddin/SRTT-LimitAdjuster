@@ -62,11 +62,14 @@ void InstallStores();           // stores.cpp: store preview camera views (item_
 void InstallCoop();            // coop.cpp: co-op world item replication (items_3d index bits)
 void CoopItemCount(DWORD count);   // coop.cpp: [Auto] "items_3d" also sets the index width
 void InstallSlots();           // slots.cpp: customization slot types 24 -> 32
+void InstallCharacterSlots();  // vehicles.cpp: memory of one streamed character / close-up (after InstallSlots)
 void InstallCharacters();      // characters.cpp: character table + name map + names pool, definitions linker
+void InstallGangStyles();      // gangstyles.cpp: gang styles 20 -> 127
 void InstallCheats();
 void InstallGarage();           // garage.cpp: DLC / added cars in the garage past the save's 20
 void InstallAnimGroups();
 void InstallPersonalities();   // personalities.cpp: ai_personalities 20 -> [Characters] Personalities
+void InstallBehaviors();       // behaviors.cpp: ai_behavior.xtbl 44 / 140 -> 126 / 2048
 void InstallRanks();           // ranks.cpp: spawn_info_ranks 55 -> [Characters] SpawnRanks (no bound in the game)
 void InstallAnimProps();       // animprops.cpp: animation properties records + name hash 6500 -> [Anim] AnimProperties
 void InstallEffects();         // effects.cpp: explosion / effect / vfx tables      // animgroups.cpp: anim groups past the compiled-in 34 + parent link guard          // cheats.cpp: cheat table, unlocked / pending lists, save cap

@@ -16,12 +16,22 @@ cars. The Packfile Loader loads the files themselves.
 On its own it adds no content. The SRTT Packfile Loader works without it for
 smaller mods, but needs it for bigger ones and for added cars and weapons.
 
-## New in 1.0.1
+## New in 1.0.2
 
-**Update if you use 1.0.0.** With 29 or more homies, 1.0.0 can damage your
-save: the game overwrites your respect in it, and loading it can crash. 1.0.1
-fixes that, a crash at start with a few added characters, and makes room for
-more interface screens. All changes are in `CHANGELOG.md`.
+Added cars in your garage stay the same cars when you add, remove or reorder
+car mods. Load and save each of your saves once with 1.0.2 **before** you
+change your car mods, so their names get stored. Mods can also put DLC clothing
+into the clothing stores, unlockables they add to a respect level reach saves
+that are already past it, and DLC and added cars can be gang vehicles.
+
+132 added cars now really fit. With many of them, earlier versions crashed while
+the game started. Mods can also give characters bigger textures, which needs
+version 1.0.2 of the Packfile Loader too. All changes are in `CHANGELOG.md`.
+
+You can keep your `LimitAdjuster.ini`. Set `VehicleSlotKB=2048` in it to use up
+to 47 MB less memory.
+
+**Still on 1.0.0? Update.** With 29 or more homies, 1.0.0 can damage your save.
 
 ## Requirements
 
@@ -68,25 +78,33 @@ above that without you editing the ini:
 | Items (`items_3d`) | 430 | 2,048 | 16,384 | with the loader |
 | Inventory items (`items_inventory`) | 110 | 250 | 250 | |
 | Sound banks | 547 | 1,024 | 8,192 | with the loader |
-| Radio cues | 925 | 2,048 | 65,520 | with the loader |
-| Mixtape tracks | 145 | 512 | 8,192 | with the loader |
+| Radio cues | 925 | 2,048 | 32,767 | with the loader |
+| Radio songs listed in the Mixtape (not User Track Player's songs, which have their own limit) | 145 | 512 | 8,192 | with the loader |
 | Streamed sounds per weapon bank | 24 | 48 | 127 | with the loader |
 | Weapon sound banks loaded at once | 32 | 64 | 127 | with the loader |
 | Streamed sounds per vehicle bank | 15 | 15 | 127 | with the loader |
+| Lines per player voice | 1,350 | 4,096 | 4,096 | |
+| Recordings per player voice | 1,950 | 4,096 | 4,096 | |
 | Size of a bank with audio | 128 MB | 2 GB | 2 GB | |
-| Vehicles | 132 | 256 | 256 | |
+| Vehicles (132 of them added cars) | 132 | 253 | 253 | |
 | DLC and added cars in the garage | 20 | all | all | |
-| Memory per streamed vehicle | 2 MB | 3 MB | 8 MB | with the loader |
+| Memory per streamed vehicle | 2 MB | 2 MB, more when your cars need it | 8 MB | with the loader |
 | Clothing slot types | 24 | 32 | 32 | |
 | Cloth physics files | 384 | 4,096 | 65,520 | always |
 | Compositing layers | 600 | 1,200 | 4,096 | with the loader |
 | Streamable containers | 9,000 | 65,520 | 65,520 | |
+| Gang styles | 20 | 127 | 127 | |
+| Gang signs | 127 | 255 | 255 | |
 | Weapon store camera views | 46 | 255 | 255 | |
 | Characters | 468 | 1,024 | 4,096 | with the loader |
 | Names in `character_definitions` | 20 KB | 512 KB | 512 KB | |
 | Heads and props in `character_definitions` | 32 KB | 512 KB | 512 KB | |
 | Spawn ranks | 55 | 256 | 1,024 | with the loader |
+| Memory per streamed character | 2 MB | 2 MB, more when your mods need it | 8 MB | with the loader 1.0.2 |
+| Memory per character close-up | 2.5 MB | 2.5 MB, more when your mods need it | 16 MB | with the loader 1.0.2 |
 | AI personalities | 20 | 64 | 255 | with the loader |
+| AI behaviours | 44 | 126 | 126 | |
+| Weapon entries of the AI behaviours | 140 | 2,048 | 2,048 | |
 | Cheats | 200 | 400 | 4,096 | with the loader |
 | Animation groups | 34 | 4,096 | 4,096 | |
 | Animations | 6,500 | 7,500 | 7,500 | |
@@ -97,6 +115,7 @@ above that without you editing the ini:
 | VFX | 600 | 1,024 | 4,096 | with the loader |
 | Objects damaged per explosion | 64 | 64 | 4,096 | |
 | Decals (bullet holes, blood, tyre marks) | 256 | 1,536 | 4,096 | |
+| Memory of all scripts (menus, HUD, missions) | 8 MB | 16 MB | 16 MB | |
 | UI images | 1,664 | 2,048 | 2,304 | with the loader |
 | Names of UI screens and their scripts | 12 KB | 64 KB | 64 KB | |
 | Texts of the game / of the DLC | 1088 KB / 50 KB | 1088 KB / 50 KB | 64 MB each | with the loader |
@@ -112,7 +131,8 @@ ini explains every setting.
 With the loader it also makes room for the mod packfiles themselves (the
 game's 27 slots are all in use) and for the interface textures mods add.
 
-It fixes four vanilla bugs along the way: base-game unlockables past 350
+It fixes six vanilla bugs along the way: the gang never uses the vehicles or the
+gang sign you choose in a crib, base-game unlockables past 350
 corrupting the save, DLC and added cars past 20 lost from the garage, more
 than 400 character definitions overwriting the stack, and inventory / weapon
 entries left broken when memory runs out.
@@ -128,8 +148,15 @@ The save itself still holds the first 20. The others are in a small file
 next to it, `sr3save_XX.garage` (`XX` is the number of the save). If you copy
 or back up a save, take that file with it.
 
+The game saves garage cars by number, and the numbers of added cars change
+with your mods. So the same file also stores their names, and loading finds
+each car again, whatever its number is now. If you remove a car's mod, its
+garage cars disappear, but they are kept with the save and come back with the
+mod.
+
 Without this plugin, or without that file, the save still loads, with its 20
-DLC and added cars. Saving then without the plugin drops the others for good.
+DLC and added cars. Saving then without the plugin drops the others for good,
+and added cars are found by number only.
 
 The number of cars the garage holds in all is unchanged. "Your garage is
 full" still appears at 64 stored cars (cars you were given as a reward don't
@@ -148,11 +175,84 @@ Content that mods add works without any settings:
   based on, including reloads. Dual-wielded weapons can have their own reload
   animations.
 - **Vehicles** a mod marks with `Chassis_Can_Crush` crush cars like tanks do.
+- **Gang vehicles**: `gang_vehicles` in `gang_customization.xtbl` can list DLC
+  and added cars. A car needs a variant named `saints`, because that is the one
+  the menu shows; cars without it are left out, with a line in the log. The
+  chosen cars are saved by name in the `.garage` file. While the mod of a chosen
+  car isn't installed, the slot has a standard car. The list holds 128 cars.
+- **The gang uses your choices**: the chosen vehicles drive around in Saints
+  colours, and gang members greet and answer with the chosen sign. The original
+  game ignores both. To turn this off, set `ChosenGangVehicles` or
+  `ChosenGangSign` to 0 under `[Content]` in the ini.
+- **DLC clothing in stores**: `customization_stores.xtbl` can list items and
+  outfits of the DLC. Only players who own the DLC see them. A store holds 255
+  items and 73 outfits.
+- **Clothing rewards in chosen stores**: the game gives an unlocked `Clothes` or
+  `Outfit` reward to the player and then sells it in every clothing store. Put a
+  list into `<Clothes>` or `<Outfit>` in `unlockables.xtbl`, and only those
+  stores sell it. An empty list means no store does.
+
+  ```xml
+  <Type>
+      <Outfit>
+          <Outfit>Zimos Bling Pack</Outfit>
+          <Stores>
+              <Store>Lets_Pretend</Store>
+              <Store>Planet_Saints</Store>
+          </Stores>
+      </Outfit>
+  </Type>
+  ```
+
+  The names are those in `customization_stores.xtbl`. Without the Limit Adjuster
+  the list is ignored, and every store sells the reward.
+- **DLC rewards to earn**: the game gives everything from your DLC packs after
+  the third mission. Put `<Auto_Unlock>Never</Auto_Unlock>` into the entry in
+  `unlockables.xtbl`, and it isn't given by itself. Your mod can then put it on a
+  respect level or make it a mission reward. Players who don't own the DLC don't
+  see it. This also works for the unlockables of the original game that some
+  packs give early. What a save already has stays unlocked.
+- **More damage types to resist**: `<Source>` of a `<Damage_Resist>` in
+  `unlockables.xtbl` takes `bullet`, `explosion`, `vehicle`, `fire` and `falling`.
+  It can now also be a flag from `ammo.xtbl` (`laser`, `incendiary`,
+  `penetrating`, `armor piercing`, `projectile`, `thrown`, `water`, `sewage`) or
+  the name of an ammo, such as `Stun Charge`:
+
+  ```xml
+  <Type>
+      <Damage_Resist>
+          <Source>laser</Source>
+          <Resist_Percent>50</Resist_Percent>
+      </Damage_Resist>
+  </Type>
+  ```
+
+  It protects from hits by weapons with that ammo, on top of the resistance to
+  bullets, fire or explosions. Of several levels of the same type, the highest
+  counts. Without the Limit Adjuster, such an entry has no effect.
+- **Activity rewards**: list as many unlockables as you want in the activity's own
+  table. They come with the game's two rewards when the activity is done:
+
+  ```xml
+  <Activity>
+      <Name>_A_ES_NE_01</Name>
+      <Extra_Rewards>
+          <Unlockable>my_unlockable</Unlockable>
+      </Extra_Rewards>
+  </Activity>
+  ```
+
+  `<Unlockables>` in `activity_types.xtbl`, for finishing all activities of a
+  type, takes 16 instead of 3. Saves that are past them get new ones silently.
+- **Respect levels**: unlockables a mod adds to `respect_levels.xtbl` also reach
+  saves that are past the level. Those with a price can be bought, the others
+  are given when the save is loaded.
 - **A plus in the menus** marks what mods add: clothing, outfits, hair, cars,
-  weapons and rims, in stores, wardrobe, garage, weapon cache and the phone's
-  vehicle list.
-- **The DLC symbol** also appears on DLC hair, weapons and cars in the phone's
-  list, where the game doesn't show it.
+  weapons, rims, taunts and compliments, in stores, plastic surgery, wardrobe,
+  garage, weapon cache and the phone's vehicle list, and gang styles, members,
+  signs and vehicles in the gang customization.
+- **The DLC symbol** also appears on DLC hair, weapons, cars in the phone's
+  list, gang styles and members, where the game doesn't show it.
 
 `[Content]` in the ini has a setting for each: `AddedItemIcons` for the plus,
 `DlcIcons` for the DLC symbol. `ContentSymbols` sets where they appear: `all`
@@ -188,11 +288,14 @@ gets while you play, for example `vehicles: 144 / 256 used`.
 | `UNSUPPORTED GAME EXE` | DX9 mode or another game build. Start the game in DX10/DX11 mode. |
 | `NOT patched`, `NOT raised` | Another mod already changed that part of the game. That limit stays as it was. |
 | `WARNING: over 90% full`, `FULL` | Raise that limit in the ini. |
+| `co-op item indexes` over 90% | Normal with the loader. It makes more room by itself, see "Co-op". |
 | `decals` full, without a warning | Normal. The game removes the oldest decal when it needs room. |
 | the same for `animation files` | Normal, also without mods. The game loads animations as you play and reuses freed entries once all 7,500 are taken. |
 | `another plugin takes care of the garage` | Another plugin already keeps the garage cars past 20. Only one of them does it. |
 | `this save was damaged by more than 28 homies` | The save was made with 1.0.0. It loads, but check your respect. If it is wrong, load an older save. |
 | `belongs to another save` | The `.garage` file doesn't match the save, so only its 20 DLC and added cars were loaded. |
+| `clothing stores: unlockable ...: there is no store` | A mod's `<Stores>` list has a store name that doesn't exist. |
+| `clothing stores: ... left out` | A mod sells clothing with a name that no loaded table has: a typo, or its DLC isn't installed. The rest of the store is fine. |
 | `more than the engine ceiling` | Your mods need more than the game can handle. Remove some. |
 
 No log at all means the ASI loader didn't load the `.asi`. Check that
@@ -220,12 +323,12 @@ Your saves keep working, each with 20 of its DLC and added garage cars.
 - `[Anim] AnimFiles` (more than 7,500 animation files) is experimental and
   off by default.
 - The garage still holds 64 stored cars.
-- Saves store garage cars by slot number, not by name. If you remove, replace
-  or reorder mods that add cars, added cars in your garage can turn into other
-  added cars, with wrong parts or colors, and that may crash the game. Before you
-  change those mods, take the added cars out of the garage and save. Adding a
-  car that loads after the others is safe. Added weapons are stored by name,
-  so they aren't affected.
+- A save that was last saved without 1.0.2 has no names for its added garage
+  cars. If your car mods changed since then, those cars can be other cars now.
+  Load and save it once before you change car mods.
+- Parts and colors of a garage car are saved by number. If an update of a car
+  mod changes the car's parts, its customized garage cars can look wrong, and
+  that may crash the game.
 - Cars that went missing from a save before this plugin was installed can't
   be brought back.
 

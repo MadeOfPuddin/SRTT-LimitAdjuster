@@ -11,6 +11,8 @@
 // Output: <run>\selftest.log; exit code 0 = ok.
 
 #include <windows.h>
+#include <utility>
+#include <cmath>
 #include <cstdio>
 #include <cstdarg>
 #include <cstring>
@@ -224,19 +226,27 @@ static void TestSoundBanks()
 }
 
 // ---- vehicles ---------------------------
+static DWORD CallTarget(DWORD site);
 static void TestVehicles()
 {
     Out("-- vehicle table\n");
-    // vehicle stream slots (3 MB, grown to 0x350000 by TestAuto): slot / character gpu 25 x / vehicle total 20 x / tuning shop
-    CHECK(At<DWORD>(0x005D5348) == 0x350000 && At<DWORD>(0x005D5352) == 25 * 0x350000 && At<DWORD>(0x005D5362) == 20 * 0x350000
-          && At<DWORD>(0x005D58E9) == 2 * 0x350000 && At<DWORD>(0x005D58EE) == 0x350000,
-          "vehicle slots %X / %X / %X / %X / %X", At<DWORD>(0x005D5348), At<DWORD>(0x005D5352), At<DWORD>(0x005D5362),
-          At<DWORD>(0x005D58E9), At<DWORD>(0x005D58EE));
+    // vehicle stream slots (2 MB, grown to 0x350000 by TestAuto): total 20 x / tuning shop
+    CHECK(At<DWORD>(0x005D5362) == 20 * 0x350000 && At<DWORD>(0x005D58E9) == 2 * 0x350000 && At<DWORD>(0x005D58EE) == 0x350000,
+          "vehicle slots %X / %X / %X", At<DWORD>(0x005D5362), At<DWORD>(0x005D58E9), At<DWORD>(0x005D58EE));
     // externalized vehicle component pools: cpu 256 KB, gpu 16 MB
     CHECK(At<DWORD>(0x005D3AE8) == 0x51000 && At<DWORD>(0x005D3B42) == 0x51000          // grown by TestAuto
           && At<DWORD>(0x005D3AF8) == 0x1600000 && At<DWORD>(0x005D3B9C) == 0x1600000,
           "vehicle component pools %X / %X / %X / %X", At<DWORD>(0x005D3AE8), At<DWORD>(0x005D3B42),
           At<DWORD>(0x005D3AF8), At<DWORD>(0x005D3B9C));
+    // clothing memory: what is allocated = the size that is stored
+    CHECK(At<DWORD>(0x005D3959) == 0x200000 && At<DWORD>(0x005D3999) == 0x200000, "clothing memory %X / %X", At<DWORD>(0x005D3959), At<DWORD>(0x005D3999));
+    // memory of the vehicles' records: 2 MB, and 4 MB of our own for the DLC tables + added cars
+    CHECK(At<DWORD>(0x005D39B9) == 0x200000 && At<DWORD>(0x005D39F9) == 0x200000 && At<DWORD>(0x005D3795) == 0x400000,
+          "vehicle memory %X / %X / %X", At<DWORD>(0x005D39B9), At<DWORD>(0x005D39F9), At<DWORD>(0x005D3795));
+    const DWORD poolArgs[4] = {0x400000, 4, 0, 0};
+    BYTE* pool = (BYTE*)Call(CallTarget(0x005D3759), 0x0489CA20, 4, poolArgs);
+    MEMORY_BASIC_INFORMATION mi;
+    CHECK(pool && VirtualQuery(pool, &mi, sizeof mi) && mi.RegionSize >= 0x400000 && mi.Protect == PAGE_READWRITE, "dlc memory %p", pool);
     const DWORD OLD = 0x05BCFD50, E = 0xB80, N = 256;
     DWORD T = At<DWORD>(0x00AC0996);
     CHECK(T != OLD && (T & 0xF) == 0, "table not moved (%08X)", T);
@@ -708,6 +718,814 @@ static void TestStores()
     }
 }
 
+static void SetJmp(DWORD at, void* to, BYTE* keep);
+// ---- clothing store rows (content_stores.cpp) ----------------------------------------------
+// A small customization world: base items b0.., a DLC item in the base table (item "base_dlc", outfit "base_dlc_outfit", pack 5 owned),
+// a DLC table that only exists between FakeDlcLoad and FakeDlcUnload (pack 5 owned, pack 6 not). The game's own name
+// lookup, hash, ownership check, store lookup and menu filters run on it.
+static const DWORD CS_NAMES = 0x05706AD8, CS_ITEMS = 0x056E2F48, CS_COUNT = 0x056E2F08, CS_OUTFITS = 0x056E2F38;
+static const int CS_BASE = 300;
+struct CsName { const char* name; short index, pad; };
+static CsName g_CsNames[CS_BASE + 20];
+static CsName* g_CsBucket = g_CsNames;
+static BYTE g_CsVariants[CS_BASE + 20][2 * 0x70];
+static BYTE g_CsOutfits[100][0x7C];
+static char g_CsText[CS_BASE + 20][16];
+static XNode* g_CsRoot;
+static int g_CsClosed;
+static void CsItem(const char* name, BYTE owner)
+{
+    DWORD n = At<DWORD>(CS_COUNT)++, item = CS_ITEMS + n * 0x7C;
+    memset((void*)item, 0, 0x7C);
+    memset(g_CsVariants[n], 0, sizeof g_CsVariants[n]);
+    At<const char*>(item + 8) = name;
+    At<DWORD>(item + 0x2C) = (DWORD)g_CsVariants[n];
+    At<DWORD>(item + 0x30) = 2;
+    At<const char*>((DWORD)g_CsVariants[n] + 0xC) = "red";
+    At<const char*>((DWORD)g_CsVariants[n] + 0x70 + 0xC) = "blue";
+    At<BYTE>(item + 0x78) = owner;
+    g_CsNames[n] = {name, (short)n, 0};
+    g_CsNames[n + 1] = {nullptr, -1, 0};
+}
+static int g_CsOutfitN;
+static DWORD CsOutfit(const char* name, BYTE owner)
+{
+    DWORD o = (DWORD)g_CsOutfits[g_CsOutfitN++], head = At<DWORD>(CS_OUTFITS);
+    // +0x60 keeps what the last use of the record left, as in the game
+    At<const char*>(o) = name;
+    At<DWORD>(o + 4) = Hash(name);
+    At<BYTE>(o + 0x78) = owner;
+    if (!head) At<DWORD>(CS_OUTFITS) = At<DWORD>(o + 0x70) = At<DWORD>(o + 0x74) = o;
+    else
+    {
+        DWORD last = At<DWORD>(head + 0x74);
+        At<DWORD>(last + 0x70) = At<DWORD>(head + 0x74) = o;
+        At<DWORD>(o + 0x70) = head;
+        At<DWORD>(o + 0x74) = last;
+    }
+    return o;
+}
+static void CsWorld()
+{
+    memset(g_CsOutfits, 0, sizeof g_CsOutfits);
+    g_CsOutfitN = 0;
+    At<DWORD>(CS_COUNT) = At<DWORD>(CS_OUTFITS) = 0;
+    At<int>(CS_NAMES + 0x60) = 1;
+    At<CsName**>(CS_NAMES + 0x64) = &g_CsBucket;
+    for (int i = 0; i < CS_BASE; i++)
+    {
+        snprintf(g_CsText[i], 16, "b%d", i);
+        CsItem(g_CsText[i], 0xFF);
+    }
+    CsItem("base_dlc", 0);
+    CsOutfit("base_outfit", 0xFF);
+    CsOutfit("base_dlc_outfit", 0);
+    CsOutfit("base_outfit2", 0xFF);
+    memset((void*)0x061FEBE8, 0, 0x106F8);
+}
+static void __cdecl FakeDlcLoad()
+{
+    CsItem("dlc_item", 5);
+    CsItem("dlc_not_owned", 6);
+    CsOutfit("dlc_outfit", 5);
+    CsOutfit("dlc_outfit_not_owned", 6);
+    DWORD mine = CsOutfit("reused", 0xFF);              // the player's own outfit in a record a DLC outfit had before
+    At<DWORD>(mine + 0x6C) = 1;
+    At<BYTE>(CS_ITEMS + CS_BASE * 0x7C + 0x78) = 5;     // the key handler: pack ids for the base table's DLC content
+    At<BYTE>((DWORD)g_CsOutfits[1] + 0x78) = 5;
+    At<BYTE>(0x061FEBE8 + 5 * 0x108 + 0x101) = 5;       // known + loaded, last
+    At<BYTE>(0x061FEBE8 + 5 * 0x108 + 0x103) = 3;
+    At<BYTE>(0x061FEBE8 + 6 * 0x108 + 0x103) = 1;
+}
+static bool g_CsEmptied;
+static void __cdecl FakeDlcUnload()
+{
+    g_CsEmptied = At<DWORD>((DWORD)g_CsVariants[0] + 0x68) == 0 && At<DWORD>((DWORD)g_CsOutfits[3] + 0x60) == 0
+                  && At<DWORD>(At<DWORD>(0x056E2F18) + 0xC) == 0;
+    At<DWORD>(CS_COUNT) = CS_BASE + 1;
+    g_CsNames[CS_BASE + 1] = {nullptr, -1, 0};
+    memset(g_CsVariants[CS_BASE + 1], 0xDD, sizeof g_CsVariants[0] * 2);    // the DLC pool is gone
+    g_CsOutfitN = 3;
+    DWORD head = (DWORD)g_CsOutfits[0];
+    At<DWORD>(head + 0x74) = (DWORD)g_CsOutfits[2];
+    At<DWORD>((DWORD)g_CsOutfits[2] + 0x70) = head;
+    At<BYTE>(CS_ITEMS + CS_BASE * 0x7C + 0x78) = 0;
+    At<BYTE>((DWORD)g_CsOutfits[1] + 0x78) = 0;
+    At<BYTE>(0x061FEBE8 + 5 * 0x108 + 0x101) = At<BYTE>(0x061FEBE8 + 5 * 0x108 + 0x103) = 0;
+}
+static XNode* __cdecl FakeOpen(const char*, void*, int) { return g_CsRoot; }
+static void __cdecl FakeClose(void*) { g_CsClosed++; }
+static void __cdecl FakeNothing() {}
+static BYTE g_CsPool[0x40000];
+static DWORD g_CsPoolAt;
+static void* __fastcall CsPoolAlloc(void*, void*, DWORD size, DWORD, DWORD, DWORD)
+{
+    void* p = g_CsPool + g_CsPoolAt;
+    g_CsPoolAt += (size + 15) & ~15u;
+    return p;
+}
+static XNode* CsStore(const char* name)
+{
+    XNode* st = AddChild(g_CsRoot, NewNode("Store"));
+    AddChild(st, NewNode("Name", name));
+    AddChild(st, NewNode("Items"));
+    AddChild(st, NewNode("Outfits"));
+    return st;
+}
+static void CsSell(XNode* st, const char* item, const char* variant = nullptr)
+{
+    XNode* r = AddChild(st->child->next, NewNode("Store_Item"));
+    AddChild(r, NewNode("Item", item));
+    XNode* v = AddChild(r, NewNode("Variants"));
+    if (variant) AddChild(AddChild(v, NewNode("Item_Variant")), NewNode("Variant", variant));
+}
+static void CsSellOutfit(XNode* st, const char* outfit)
+{
+    AddChild(AddChild(st->child->next->next, NewNode("Outfit_Element")), NewNode("Outfit", outfit));
+}
+static bool CsSold(const char* store, const char* item, int variant = 0)       // through the store menu's filter
+{
+    DWORD a[2] = {C1(0x00820E40, (DWORD)store), 0};
+    WORD n = (WORD)Call(0x00DB4E90, CS_NAMES, 1, (DWORD*)&item);
+    if (!a[0] || n == 0xFFFF) return false;
+    a[1] = At<DWORD>(CS_ITEMS + n * 0x7C + 0x2C) + variant * 0x70;
+    return (Call(0x00820910, 0, 2, a) & 0xFF) != 0;
+}
+static bool CsSoldOutfit(const char* store, int outfit)
+{
+    DWORD a[2] = {C1(0x00820E40, (DWORD)store), (DWORD)g_CsOutfits[outfit]};
+    return a[0] && (Call(0x00820950, 0, 2, a) & 0xFF) != 0;
+}
+static int CsTry(DWORD fn, DWORD arg)
+{
+    __try { C1(fn, arg); return 0; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return 1; }
+}
+// <Stores> of an unlockable: read by the patched parser loop, then the game's own menu function FUN_0082CC20 fills the
+// lists of store "A" and "B". One entry with an outfit, one with clothes, unlocked, with and without the tag.
+static BYTE g_MsSlots[3][0x44], g_MsCats[2][0x40], g_MsStyles[8][12], g_MsPlayer[0x3000];
+static DWORD g_MsSlotList[1];
+static DWORD __cdecl MsPlayer() { return (DWORD)g_MsPlayer; }
+static DWORD __cdecl MsCats() { return 2; }
+static DWORD __cdecl MsCat(DWORD i) { return (DWORD)g_MsCats[i]; }
+static DWORD __cdecl MsYes() { return 1; }
+static DWORD __cdecl MsNo() { return 0; }
+static void MsOpen(const char* store, bool& item, bool& outfit)
+{
+    DWORD rec = store ? C1(0x00820E40, (DWORD)store) : 0, it = CS_ITEMS + 0 * 0x7C;
+    At<DWORD>(0x057072C0) = rec;                        // what the menu's callers do
+    At<DWORD>(0x057072C4) = 0;
+    At<DWORD>(it + 0x5C) = 0;
+    At<DWORD>((DWORD)g_CsOutfits[0] + 0x64) = 0;
+    DWORD a[3] = {rec, 0, 1};
+    Call(0x0082CC20, 0, 3, a);
+    item = At<DWORD>(it + 0x5C) != 0;
+    outfit = At<DWORD>((DWORD)g_CsOutfits[0] + 0x64) != 0;
+}
+// <Auto_Unlock>Never: the game's own function writes what the packs give into the entries (FUN_0071CC90)
+static BYTE* g_AuEntry;
+static int g_AuLoads, g_AuHashes;
+static bool g_AuSwapped;
+static void __cdecl AuDlcLoad()
+{
+    g_AuLoads++;
+    if (!g_AuSwapped) g_AuHashes += *(DWORD*)g_AuEntry == Hash("n_owned") && *(DWORD*)(g_AuEntry + 0x100) == Hash("n_not_owned");
+    if (At<BYTE>(0x047586CF) == 0)
+    {
+        FakeDlcLoad();
+        memset(g_AuEntry + 0x400, 0, 0x100);            // an unlockable of a DLC table
+        *(DWORD*)(g_AuEntry + 0x400) = Hash("n_dlc");
+        *(DWORD*)(g_AuEntry + 0x404) = 0x10;
+        g_AuEntry[0x4FC] = 0xFF;
+        At<DWORD>(0x04929C9C) = 5;
+    }
+    At<BYTE>(0x061FEBE8 + 5 * 0x108 + 0x101) = 5;
+    At<BYTE>(0x061FEBE8 + 5 * 0x108 + 0x103) |= 2;
+    static DWORD packs[2] = {0x061FEBE8 + 5 * 0x108, 0x061FEBE8 + 6 * 0x108};
+    static DWORD list[3] = {(DWORD)packs, 2, 2};
+    C1(0x0071CC90, (DWORD)list);
+}
+static void TestAutoUnlock(DWORD next)
+{
+    Out("-- unlockables that aren't given by themselves\n");
+    DWORD table = At<DWORD>(0x0071A4F2), count = At<DWORD>(0x04929C9C), none = At<DWORD>(0x05ED21E4);
+    static BYTE saved[5][0x100];
+    memcpy(saved, (void*)table, sizeof saved);
+    static const struct { const char* name; DWORD pack, dlc; } ENTRIES[4] = {
+        {"n_owned", 5, 1}, {"n_not_owned", 6, 1}, {"n_base", 5, 2}, {"n_plain", 5, 1}};
+    static DWORD registry[4][4];
+    DWORD keepReg[3];
+    memcpy(keepReg, (void*)0x05D478B8, 12);
+    BYTE* e = g_AuEntry = (BYTE*)table;
+    memset(e, 0, sizeof saved);
+    for (int i = 0; i < 4; i++)
+    {
+        *(DWORD*)(e + i * 0x100) = Hash(ENTRIES[i].name);
+        *(DWORD*)(e + i * 0x100 + 4) = 0x10;
+        *(DWORD*)(e + i * 0x100 + 0xC8) = 0x7E570000 + i;                   // its title
+        *(DWORD*)(e + i * 0x100 + 0xF8) = ENTRIES[i].dlc;
+        e[i * 0x100 + 0xFC] = ENTRIES[i].dlc == 1 ? 0 : 0xFF;
+        DWORD r[4] = {ENTRIES[i].pack, 1, ENTRIES[i].dlc, Hash(ENTRIES[i].name)};
+        memcpy(registry[i], r, 16);
+    }
+    At<DWORD>(0x04929C9C) = 4;
+    At<DWORD>(0x05D478B8) = (DWORD)registry; At<DWORD>(0x05D478BC) = At<DWORD>(0x05D478C0) = 4;
+    auto hash = [&](int i) { return *(DWORD*)(e + i * 0x100); };
+    auto kind = [&](int i) { return *(DWORD*)(e + i * 0x100 + 0xF4); };
+
+    BYTE keep[5];
+    SetJmp(0x004819D0, (void*)AuDlcLoad, keep);
+    CsWorld();
+    At<BYTE>(0x047586CF) = 0;
+    C0(0x00481940);                                     // without the tag: the pack gives its content
+    CHECK(kind(0) == 1 && kind(2) == 1 && kind(3) == 1 && kind(1) == 0 && hash(1) == Hash("n_not_owned"), "no tag: %u %u %u %u", kind(0), kind(1), kind(2), kind(3));
+    DWORD arg = 0;
+    Call(0x00481980, 0, 1, &arg);
+
+    *(DWORD*)(e + 0x400) = none;                        // the entry of the DLC table
+    At<DWORD>(0x04929C9C) = 4;
+
+    XNode* list = NewNode("Table");
+    for (int i = 0; i < 4; i++)
+    {
+        XNode* u = AddChild(list, NewNode("Unlockable"));
+        AddChild(u, NewNode("Name", ENTRIES[i].name));
+        if (i < 3) AddChild(u, NewNode("Auto_Unlock", i ? "Never" : "never"));
+        else AddChild(u, NewNode("Auto_Unlock", "Silently"));
+    }
+    for (int i = 0; i < 4; i++) { e[i * 0x100 + 0xFC] = ENTRIES[i].dlc == 1 ? 0 : 0xFF; *(DWORD*)(e + i * 0x100 + 0xF4) = 0; }
+    for (XNode* u = list->child; u;)
+    {
+        DWORD a[3] = {(DWORD)list, (DWORD)u, (DWORD)"Unlockable"};
+        u = (XNode*)Call(next, 0, 3, a);
+    }
+    CHECK(hash(0) == Hash("n_owned") && hash(1) == Hash("n_not_owned") && hash(2) == Hash("n_base") && hash(3) == Hash("n_plain"), "base table read: entries hidden before the game sorts them");
+    // every name still on the entry it came with
+    auto right = [&]() {
+        for (DWORD i = 0; i < At<DWORD>(0x04929C9C); i++)
+        {
+            DWORD k = *(DWORD*)(e + i * 0x100 + 0xC8) - 0x7E570000, h = *(DWORD*)(e + i * 0x100);
+            if (k < 4 && h != none && h != Hash(ENTRIES[k].name)) return false;
+        }
+        return true;
+    };
+
+    // the game's own parser reads the levels now, before the DLC
+    static BYTE levels[3 * 0x64];
+    DWORD levelCount = At<DWORD>(0x048B78C0);
+    memcpy(levels, (void*)0x048B78D8, sizeof levels);
+    static DWORD rewards[3][20];
+    for (int i = 0; i < 3; i++)
+    {
+        At<DWORD>(0x048B78D8 + i * 0x64 + 8) = (DWORD)rewards[i];
+        At<DWORD>(0x048B78D8 + i * 0x64 + 0xC) = 20;
+    }
+    g_CsRoot = NewNode("root");
+    XNode* lv = AddChild(AddChild(g_CsRoot, NewNode("respect_levels")), NewNode("levels"));
+    for (int i = 0; i < 3; i++)
+    {
+        XNode* l = AddChild(lv, NewNode("respect_level"));
+        AddChild(l, NewNode("Rank", "HUD_RANK")); AddChild(l, NewNode("Respect", "100"));
+        XNode* u = AddChild(l, NewNode("Unlockables"));
+        if (i == 1) for (const char* n : {"n_plain", "n_owned", "n_not_owned", "n_dlc", "n_base", "n_typo"}) AddChild(u, NewNode("Unlockable", n));
+        if (i == 2) for (int k = 0; k < 22; k++) AddChild(u, NewNode("Unlockable", k ? "n_plain" : "n_owned"));
+    }
+    BYTE keepText[5];
+    SetJmp(0x008491C0, (void*)MsNo, keepText);          // the rank's text, no string tables here
+    C0(0x0060DDC0);
+    memcpy((void*)0x008491C0, keepText, 5);
+    auto level = [&](int i) { return At<DWORD>(0x048B78D8 + i * 0x64 + 0x10); };
+    CHECK(At<DWORD>(0x048B78C0) == 3 && level(1) == 4 && rewards[1][0] == Hash("n_plain") && rewards[1][3] == Hash("n_base"), "game's parser: %u levels, %u rewards", At<DWORD>(0x048B78C0), level(1));
+
+    for (int round = 0; round < 3; round++)
+    {
+        g_AuLoads = g_AuHashes = 0;
+        At<BYTE>(0x047586CF) = round == 0;              // the first time the game goes through the packs twice
+        C0(0x00481940);
+        CHECK(g_AuLoads == (round == 0 ? 2 : 1) && g_AuHashes == g_AuLoads, "round %d: entries hidden while the DLC loads (%d of %d)", round, g_AuHashes, g_AuLoads);
+        CHECK(hash(0) == Hash("n_owned") && e[0xFC] == 5 && kind(0) == 0, "round %d: owned: kind %u, pack %u", round, kind(0), e[0xFC]);
+        CHECK(hash(1) == none, "round %d: DLC that isn't owned can be found", round);
+        CHECK(hash(2) == Hash("n_base") && kind(2) == 0, "round %d: base content: kind %u", round, kind(2));
+        CHECK(kind(3) == 1, "round %d: entry without Never: kind %u", round, kind(3));
+        CHECK(level(0) == 0 && level(1) == 4 && rewards[1][0] == Hash("n_plain") && rewards[1][1] == Hash("n_owned") && rewards[1][2] == Hash("n_dlc")
+              && rewards[1][3] == Hash("n_base"), "round %d: level has %u rewards", round, level(1));
+        CHECK(level(2) == 20 && rewards[2][0] == Hash("n_owned"), "round %d: full level: %u", round, level(2));
+        DWORD h = Hash("n_owned"), h2 = Hash("n_not_owned"), a[3] = {(DWORD)&h, 0, 0};
+        e[0xF0] = e[0x1F0] = 1;                         // with a price: a level-up makes it available
+        Call(0x0071BAA0, 0, 3, a);
+        a[0] = (DWORD)&h2;
+        Call(0x0071BAA0, 0, 3, a);
+        CHECK(e[0xE1] == 1 && e[0x1E1] == 0, "round %d: level-up: owned %u, not owned %u", round, e[0xE1], e[0x1E1]);
+        e[0xE1] = 0;
+        *(DWORD*)(e + 0x400) = none;                    // the DLC table's entry goes
+        At<DWORD>(0x04929C9C) = 4;
+        Call(0x00481980, 0, 1, &arg);
+        CHECK(level(1) == 2 && rewards[1][1] == Hash("n_base"), "round %d: after the unload: %u rewards", round, level(1));
+        CHECK(kind(0) == 0 && kind(2) == 0, "round %d: after the unload: %u %u", round, kind(0), kind(2));
+        // both DLC entries are hidden now; change places as sorting would
+        CHECK(hash(0) == none && hash(1) == none, "round %d: not hidden after the unload", round);
+        BYTE x[0x100];
+        memcpy(x, e, 0x100); memcpy(e, e + 0x100, 0x100); memcpy(e + 0x100, x, 0x100);
+        At<BYTE>(0x047586CF) = 1;
+        g_AuEntry = e;
+        g_AuSwapped = true;
+        C0(0x00481940);
+        CHECK(right() && hash(1) == Hash("n_owned") && hash(0) == none, "round %d: names on the wrong entries after moving them", round);
+        *(DWORD*)(e + 0x400) = none;
+        At<DWORD>(0x04929C9C) = 4;
+        Call(0x00481980, 0, 1, &arg);
+        memcpy(x, e, 0x100); memcpy(e, e + 0x100, 0x100); memcpy(e + 0x100, x, 0x100);
+        g_AuSwapped = false;
+    }
+    memcpy((void*)0x004819D0, keep, 5);
+    memcpy((void*)0x05D478B8, keepReg, 12);
+    memcpy((void*)0x048B78D8, levels, sizeof levels);
+    At<DWORD>(0x048B78C0) = levelCount;
+    memcpy((void*)table, saved, sizeof saved);
+    At<DWORD>(0x04929C9C) = count;
+}
+
+// extra rewards of activities (content_activities.cpp): the game's own "done" lookup, the end screen's list function faked
+static BYTE g_ArAct[2][0x1F0], g_ArList[0x500];
+static DWORD g_ArVt[3];
+static int __fastcall ArType(BYTE*, void*) { return 6; }
+static void ArSetDone(int i, BYTE bits, BYTE client = 0)
+{
+    BYTE* r = (BYTE*)(0x048BAF58 + 4 + i * 0xC);
+    *(DWORD*)r = *(DWORD*)(g_ArAct[i] + 0x194);
+    r[8] = bits;
+    r[9] = client;
+}
+static DWORD ArDone(BYTE* activity) { DWORD a = (DWORD)(activity + 0x194); return Call(0x00616130, 0x048BAF58, 1, &a); }
+static DWORD __cdecl ArNothing() { return 0; }
+static void C1c(DWORD fn, DWORD self) { Call(fn, self, 0, nullptr); }
+static void ArCatchUp()                                 // the load handler of the last save section, without a player
+{
+    BYTE keep[2][5];
+    DWORD player = At<DWORD>(0x05A3637C);
+    At<DWORD>(0x05A3637C) = 0;
+    SetJmp(0x00B95CB0, (void*)ArNothing, keep[0]);
+    ((void(__cdecl*)(BYTE*, DWORD))At<DWORD>(0x0118F4D8))(nullptr, 1);
+    memcpy((void*)0x00B95CB0, keep[0], 5);
+    At<DWORD>(0x05A3637C) = player;
+}
+static void __cdecl ArEnd(BYTE* list, BYTE* activity, DWORD level)      // what FUN_0061A510 does with the list
+{
+    BYTE* r = (BYTE*)ArDone(activity);
+    bool was = r[8] >> level & 1;
+    r[8] |= 1 << level;
+    *(DWORD*)(list + 0x40C) = 0;
+    if (!was) for (DWORD h : {Hash("vanilla1"), Hash("vanilla2")}) ((DWORD*)(list + 0xC))[(*(DWORD*)(list + 0x40C))++] = h;
+}
+__declspec(naked) static void ArFakeEnd()
+{
+    __asm {
+        push dword ptr [esp + 4]
+        push edi
+        push eax
+        call ArEnd
+        add esp, 12
+        ret
+    }
+}
+static void __cdecl ArFakeClient(BYTE*) { *(BYTE*)(0x048BAF58 + 4 + 9) |= 3; }
+static void ArFinish(DWORD fn, int i, DWORD level)
+{
+    BYTE* act = g_ArAct[i];
+    BYTE* list = g_ArList;
+    __asm {
+        push edi
+        mov edi, act
+        mov eax, list
+        push level
+        call fn
+        add esp, 4
+        pop edi
+    }
+}
+static void TestActivityRewards()
+{
+    Out("-- extra rewards of activities\n");
+    DWORD levels = CallTarget(0x0061B9AF), end = CallTarget(0x0061A8A4), client = CallTarget(0x005E85A5), types = CallTarget(0x00616ED0);
+    CHECK(levels != 0x00DAFBD0 && end != 0x0061A510 && client != 0x0061ABC0 && types != 0x00616530, "calls not patched");
+    if (levels == 0x00DAFBD0) return;
+    DWORD table = At<DWORD>(0x0071A4F2), count = At<DWORD>(0x04929C9C);
+    static BYTE saved[5][0x100], doneTable[0x618], typeTable[19 * 0x94], lists[0x210];
+    memcpy(saved, (void*)table, sizeof saved);
+    memcpy(doneTable, (void*)0x048BAF58, sizeof doneTable);
+    memcpy(typeTable, (void*)0x048BA388, sizeof typeTable);
+    memcpy(lists, (void*)0x048BA060, sizeof lists);
+    BYTE* e = (BYTE*)table;
+    memset(e, 0, sizeof saved);
+    static const char* NAMES[5] = {"x1", "x2", "x_have", "x_not_owned", "t_new"};
+    for (int i = 0; i < 5; i++) { *(DWORD*)(e + i * 0x100) = Hash(NAMES[i]); *(DWORD*)(e + i * 0x100 + 4) = 0x10; e[i * 0x100 + 0xFC] = 0xFF; }
+    e[0x2E0] = 1;
+    *(DWORD*)(e + 0x3F8) = 1; e[0x3FC] = 0;
+    At<DWORD>(0x04929C9C) = 5;
+
+    // the parser asks for the levels
+    XNode* a = NewNode("Activity");
+    AddChild(a, NewNode("Name", "_A_X_01"));
+    XNode* lv = AddChild(a, NewNode("Levels"));
+    XNode* x = AddChild(a, NewNode("Extra_Rewards"));
+    for (const char* n : {"x1", "x_have", "typo", "x_not_owned", "x2"}) AddChild(x, NewNode("Unlockable", n));
+    DWORD args[2] = {(DWORD)a, (DWORD)"Levels"};
+    CHECK(Call(levels, 0, 2, args) == (DWORD)lv, "levels");
+
+    // two levels, the type has two activities
+    memset((void*)0x048BAF58, 0, sizeof doneTable);
+    At<DWORD>(0x048BAF58 + 4 + 0x300) = 2;
+    memset(g_ArAct, 0, sizeof g_ArAct);
+    g_ArVt[2] = (DWORD)ArType;
+    for (int i = 0; i < 2; i++)
+    {
+        *(DWORD*)g_ArAct[i] = (DWORD)g_ArVt;
+        *(DWORD*)(g_ArAct[i] + 0x194) = Hash(i ? "_A_X_02" : "_A_X_01");
+        *(DWORD*)(g_ArAct[i] + 0x1A0) = i ? 1 : 2;
+        ArSetDone(i, 0);
+    }
+    BYTE keep[3][5];
+    SetJmp(0x0101E3A0, (void*)ArNothing, keep[2]);      // the copy protection's check inside FUN_0071BAA0
+    SetJmp(0x0061A510, (void*)ArFakeEnd, keep[0]);
+    SetJmp(0x0061ABC0, (void*)ArFakeClient, keep[1]);
+    auto listed = [&](int i) { return ((DWORD*)(g_ArList + 0xC))[i]; };
+    auto n = [&]() { return *(DWORD*)(g_ArList + 0x40C); };
+    ArFinish(end, 0, 0);
+    CHECK(n() == 2, "first level: %u rewards", n());
+    ArFinish(end, 0, 1);
+    CHECK(n() == 4 && listed(0) == Hash("vanilla1") && listed(2) == Hash("x1") && listed(3) == Hash("x2"), "last level: %u rewards", n());
+    ArFinish(end, 0, 1);
+    CHECK(n() == 0, "played again: %u rewards", n());
+    ArFinish(end, 1, 0);
+    CHECK(n() == 2, "activity without extra rewards: %u", n());
+
+    // co-op client: its own bits, one by one
+    DWORD queue = At<DWORD>(0x0071BB59), queued = At<DWORD>(0x04929690);
+    At<DWORD>(0x04929690) = 0;
+    static BYTE start[0x170];
+    *(BYTE**)(start + 0x164) = g_ArAct[0];
+    ArSetDone(0, 0);
+    C1(client, (DWORD)start);
+    CHECK(At<DWORD>(0x04929690) == 2 && ((DWORD*)queue)[0] == table && ((DWORD*)queue)[1] == table + 0x100, "client: %u given", At<DWORD>(0x04929690));
+    e[0xE1] = e[0x1E1] = 0;
+
+    // room for more per type
+    BYTE keepTypes[5];
+    SetJmp(0x00616530, (void*)MsNo, keepTypes);
+    for (int i = 0; i < 19; i++) C1c(0x00617880, 0x048BA388 + i * 0x94);     // the constructor, no static initialisers here
+    DWORD targs[2] = {0, 0};
+    Call(types, 0, 2, targs);
+    memcpy((void*)0x00616530, keepTypes, 5);
+    DWORD rec = 0x048BA388 + 6 * 0x94;
+    CHECK(At<DWORD>(rec + 0x58) == 16 && At<DWORD>(rec + 0x54) != rec + 0x60, "types: room for %u", At<DWORD>(rec + 0x58));
+
+    for (int i = 0; i < 5; i++) ((DWORD*)At<DWORD>(rec + 0x54))[i] = Hash(i == 4 ? "t_new" : "x_have");
+    At<DWORD>(rec + 0x5C) = 5;
+    At<DWORD>(0x048BA100) = 1; At<DWORD>(0x048BA208) = (DWORD)g_ArAct[0];
+    At<DWORD>(0x048BA064) = 1; At<DWORD>(0x048BA108) = (DWORD)g_ArAct[1];
+
+    // the last one of a type, where the game's own count is off (the fake adds nothing for the type)
+    ArSetDone(0, 1); ArSetDone(1, 0);
+    ArFinish(end, 1, 0);
+    CHECK(n() == 2, "type: another one is open: %u rewards", n());
+    ArSetDone(0, 1); ArSetDone(1, 1);
+    ArFinish(end, 0, 1);
+    CHECK(n() == 5 && listed(4) == Hash("t_new"), "type: last one done: %u rewards", n());
+    ArFinish(end, 0, 1);
+    CHECK(n() == 0, "type: played again: %u rewards", n());
+    ArSetDone(0, 3); ArSetDone(1, 0);
+    ((DWORD*)At<DWORD>(rec + 0x54))[3] = Hash("vanilla1");
+    ArFinish(end, 1, 0);
+    CHECK(n() == 3 && listed(2) == Hash("t_new"), "type: on the list already: %u rewards", n());
+
+    At<DWORD>(0x048BA100) = At<DWORD>(0x048BA064) = 0;
+    ArSetDone(1, 0);
+    ArFinish(end, 1, 0);
+    CHECK(n() == 2, "type: no activities in the world: %u rewards", n());
+    At<DWORD>(0x048BA100) = At<DWORD>(0x048BA064) = 1;
+
+    // loading a save: silently, only what is done
+    auto load = [&](BYTE first, BYTE second) {
+        At<DWORD>(0x04929690) = 0;
+        for (int i = 0; i < 5; i++) e[i * 0x100 + 0xE1] = 0;
+        ArSetDone(0, first); ArSetDone(1, second);
+        ArCatchUp();
+        return At<DWORD>(0x04929690);
+    };
+    CHECK(load(1, 1) == 0, "save, one level open: %u given", At<DWORD>(0x04929690));
+    CHECK(load(3, 0) == 2, "save, one activity done: %u given", At<DWORD>(0x04929690));
+    CHECK(load(3, 1) == 3, "save, all of the type done: %u given", At<DWORD>(0x04929690));
+
+    memcpy((void*)0x0061A510, keep[0], 5);
+    memcpy((void*)0x0061ABC0, keep[1], 5);
+    memcpy((void*)0x0101E3A0, keep[2], 5);
+    memcpy((void*)table, saved, sizeof saved);
+    memcpy((void*)0x048BAF58, doneTable, sizeof doneTable);
+    memcpy((void*)0x048BA388, typeTable, sizeof typeTable);
+    memcpy((void*)0x048BA060, lists, sizeof lists);
+    At<DWORD>(0x04929C9C) = count;
+    At<DWORD>(0x04929690) = queued;
+}
+
+static void TestUnlockStores(DWORD parse, DWORD pool)
+{
+    Out("-- stores named by unlockables\n");
+    DWORD next = CallTarget(0x0071DC9D), table = At<DWORD>(0x0071A4F2), count = At<DWORD>(0x04929C9C);
+    CHECK(next != 0x00DAFBE0 && CallTarget(0x0082CDCE) != 0x0071BF00 && CallTarget(0x0082D03B) == CallTarget(0x0082CDCE)
+          && CallTarget(0x0082D02F) != 0x0071BE30, "calls not patched");
+    if (next == 0x00DAFBE0) return;
+    CsWorld();
+    g_NodeN = g_TextN = 0;
+    g_CsRoot = NewNode("Table");
+    CsStore("A"); CsStore("B");
+    C1(parse, pool);
+
+    static const struct { DWORD at; void* to; } FAKES[] = {
+        {0x009D99C0, (void*)MsPlayer}, {0x00820320, (void*)MsCats}, {0x00820330, (void*)MsCat}, {0x00820980, (void*)MsYes},
+        {0x009DA5D0, (void*)MsNo}, {0x0082A030, (void*)MsYes}};
+    BYTE keep[sizeof FAKES / sizeof *FAKES][5];
+    for (int i = 0; i < int(sizeof FAKES / sizeof *FAKES); i++) SetJmp(FAKES[i].at, FAKES[i].to, keep[i]);
+    memset(g_MsCats, 0, sizeof g_MsCats);
+    memset(g_MsSlots, 0, sizeof g_MsSlots);
+    g_MsSlotList[0] = (DWORD)g_MsSlots[0];
+    At<DWORD>((DWORD)g_MsCats[0] + 0x20) = (DWORD)g_MsSlotList;
+    At<DWORD>((DWORD)g_MsCats[0] + 0x24) = 1;
+    At<BYTE>((DWORD)g_MsCats[1] + 0x28) = 1;            // the outfits
+    for (int i = 0; i < 3; i++)
+    {
+        At<DWORD>((DWORD)g_CsOutfits[i] + 0x18) = (DWORD)g_MsStyles[i];
+        At<DWORD>((DWORD)g_CsOutfits[i] + 0x1C) = 1;
+    }
+
+    static BYTE saved[2][0x100];
+    memcpy(saved, (void*)table, sizeof saved);
+    DWORD none = At<DWORD>(0x05ED21E4);
+    BYTE* e = (BYTE*)table;
+    memset(e, 0, 0x200);
+    *(DWORD*)e = Hash("t_outfit"); *(DWORD*)(e + 4) = 0x1B; *(DWORD*)(e + 8) = (DWORD)g_CsOutfits[0]; e[0xE0] = 1;
+    BYTE* c = e + 0x100;
+    *(DWORD*)c = Hash("t_clothes"); *(DWORD*)(c + 4) = 7; c[0xE0] = 1;
+    for (int i = 0; i < 9; i++) *(DWORD*)(c + 8 + i * 20) = none;
+    *(DWORD*)(c + 8) = At<DWORD>(CS_ITEMS + 0xC) = Hash("b0");
+    At<DWORD>(0x04929C9C) = 2;
+
+    bool item, outfit;
+    for (const char* s : {"A", "B"})
+    {
+        MsOpen(s, item, outfit);
+        CHECK(item && outfit, "no tag, store %s: item %d, outfit %d", s, item, outfit);
+    }
+    // the parser's loop: the table keeps being read, the tag is picked up on the way
+    auto entry = [&](const char* name, std::initializer_list<const char*> stores, bool inType = true) {
+        XNode* list = NewNode("Table");
+        XNode* u = AddChild(list, NewNode("Unlockable"));
+        AddChild(u, NewNode("Name", name));
+        const char* kind = name[2] == 'o' ? "Outfit" : "Clothes";
+        XNode* where = u;
+        if (inType)
+        {
+            XNode* type = AddChild(u, NewNode("Type"));
+            where = AddChild(type, NewNode(kind));
+            AddChild(where, name[2] == 'o' ? NewNode("Outfit", "base_outfit") : NewNode("Items"));
+            if (name[2] == 'c') where = AddChild(type, NewNode(kind));      // a second element, as merging leaves it
+        }
+        XNode* s = AddChild(where, NewNode("Stores"));
+        for (const char* x : stores) AddChild(s, NewNode("Store", x));
+        XNode* after = AddChild(list, NewNode("Unlockable"));
+        AddChild(after, NewNode("Name", "plain"));
+        DWORD a[3] = {(DWORD)list, (DWORD)u, (DWORD)"Unlockable"};
+        CHECK(Call(next, 0, 3, a) == (DWORD)after, "%s: next entry", name);
+        a[1] = (DWORD)after;
+        CHECK(Call(next, 0, 3, a) == 0, "%s: end of the table", name);
+    };
+    entry("t_outfit", {"B"}, false);
+    MsOpen("A", item, outfit); CHECK(item && outfit, "tag outside <Type> was read: %d %d", item, outfit);
+    entry("t_outfit", {"a"});                           // names as in the game: capitals don't matter
+    MsOpen("A", item, outfit); CHECK(item && outfit, "outfit only in A, store A: %d %d", item, outfit);
+    MsOpen("B", item, outfit); CHECK(item && !outfit, "outfit only in A, store B: %d %d", item, outfit);
+    entry("t_clothes", {"nowhere", "B"});
+    MsOpen("A", item, outfit); CHECK(!item && outfit, "clothes only in B, store A: %d %d", item, outfit);
+    MsOpen("B", item, outfit); CHECK(item && !outfit, "clothes only in B, store B: %d %d", item, outfit);
+    entry("t_outfit", {"A", "B"});
+    MsOpen("B", item, outfit); CHECK(item && outfit, "outfit in both, store B: %d %d", item, outfit);
+    entry("t_outfit", {});
+    MsOpen("A", item, outfit); CHECK(!item && !outfit, "empty list, store A: %d %d", item, outfit);
+    entry("t_outfit", {"A"});
+    e[0xE0] = 0;
+    MsOpen("A", item, outfit); CHECK(!outfit, "still locked, but on sale");
+    C0(0x00481940);                                     // logs the entries and the unknown store
+
+    memcpy((void*)table, saved, sizeof saved);
+    At<DWORD>(0x04929C9C) = count;
+    At<DWORD>(0x057072C0) = 0;
+    for (int i = 0; i < int(sizeof FAKES / sizeof *FAKES); i++) memcpy((void*)FAKES[i].at, keep[i], 5);
+}
+
+static void TestClothingStores()
+{
+    Out("-- clothing stores\n");
+    static const struct { DWORD at; void* to; } FAKES[] = {
+        {0x00DB0B90, (void*)FakeOpen}, {0x00DAFBC0, (void*)FakeClose}, {0x004819D0, (void*)FakeDlcLoad},
+        {0x00481BB0, (void*)FakeDlcUnload}, {0x004818D0, (void*)FakeNothing}, {0x004819A0, (void*)FakeNothing}};
+    BYTE keep[sizeof FAKES / sizeof *FAKES][5];
+    for (int i = 0; i < int(sizeof FAKES / sizeof *FAKES); i++) SetJmp(FAKES[i].at, FAKES[i].to, keep[i]);
+    static DWORD poolVt[0x20], pool = (DWORD)poolVt;
+    poolVt[0x38 / 4] = (DWORD)CsPoolAlloc;
+
+    // what the game's own parser does with such rows (the reason for all this)
+    CsWorld();
+    g_NodeN = g_TextN = 0;
+    g_CsRoot = NewNode("Table");
+    XNode* st = CsStore("A");
+    CsSellOutfit(st, "base_outfit");
+    CsSellOutfit(st, "base_dlc_outfit");
+    CsSellOutfit(st, "base_outfit2");
+    CsSell(st, "b0"); CsSell(st, "dlc_item"); CsSell(st, "b1");
+    CHECK(CsTry(0x00829690, (DWORD)&pool) == 0, "game's parser failed on known names");
+    DWORD rec = At<DWORD>(0x056E2F18);
+    CHECK(At<DWORD>(rec + 0x138) == 1 && !CsSoldOutfit("A", 2), "game's parser: %u outfits after one that isn't owned", At<DWORD>(rec + 0x138));
+    CHECK(At<DWORD>(rec + 0xC) == 3 && At<DWORD>(rec + 0x13C + 0xC) == 0, "game's parser: %u items, second %08X", At<DWORD>(rec + 0xC), At<DWORD>(rec + 0x148));
+    CsSellOutfit(CsStore("B"), "dlc_outfit");
+    CHECK(CsTry(0x00829690, (DWORD)&pool) == 1, "game's parser takes an unknown outfit");
+
+    // the same rows and more through the patched calls
+    DWORD parse = CallTarget(0x00829C2E);
+    CHECK(parse != 0x00829690 && CallTarget(0x00481960) != 0x004819D0 && CallTarget(0x00481980) != 0x00481BB0
+          && CallTarget(0x0048194F) != 0x004819D0, "calls not patched");
+    if (parse == 0x00829690) return;
+    CsWorld();
+    g_NodeN = g_TextN = 0;
+    g_CsRoot = NewNode("Table");
+    st = CsStore("A");
+    CsSellOutfit(st, "dlc_outfit"); CsSellOutfit(st, "base_outfit"); CsSellOutfit(st, "dlc_outfit_not_owned");
+    CsSellOutfit(st, "base_dlc_outfit"); CsSellOutfit(st, "nonsense"); CsSellOutfit(st, "base_outfit2"); CsSellOutfit(st, "reused");
+    CsSell(st, "b0"); CsSell(st, "dlc_item"); CsSell(st, "nonsense"); CsSell(st, "dlc_not_owned"); CsSell(st, "base_dlc");
+    CsSell(st, "b1", "BLUE"); CsSell(st, "b1", "green"); CsSell(st, "b0", "red");
+    AddChild(AddChild(st, NewNode("flags")), NewNode("Flag", "allow_wardrobe"));
+    st = CsStore("B");
+    CsSell(st, "dlc_item", "red"); CsSellOutfit(st, "dlc_outfit");
+    CsStore("empty");
+    int closed = g_CsClosed;
+    CHECK((C1(parse, (DWORD)&pool) & 0xFF) == 1 && g_CsClosed == closed + 1, "parse");
+    rec = At<DWORD>(0x056E2F18);
+    CHECK(At<DWORD>(0x056E2F1C) == 3 && C1(0x00820E40, (DWORD)"b") == rec + 0x133C && !C1(0x00820E40, (DWORD)"C"), "%u stores", At<DWORD>(0x056E2F1C));
+    CHECK(At<BYTE>(rec + 4) == 1 && At<BYTE>(rec + 0x133C + 4) == 0, "allow_wardrobe");
+    auto baseOnly = [&](const char* when) {
+        CHECK(At<DWORD>(rec + 0xC) == 2 && At<DWORD>(rec + 0x138) == 2 && At<DWORD>(rec + 8) == rec + 0x13C, "%s: %u items, %u outfits", when,
+              At<DWORD>(rec + 0xC), At<DWORD>(rec + 0x138));
+        CHECK(At<DWORD>(rec + 0x133C + 0xC) == 0 && At<DWORD>(rec + 0x133C + 8) == 0 && At<DWORD>(rec + 0x133C + 0x138) == 0, "%s: store B not empty", when);
+        CHECK(CsSold("A", "b0") && CsSold("A", "b0", 1) && !CsSold("A", "b1", 0) && CsSold("A", "b1", 1) && !CsSold("B", "b0")
+              && !CsSold("A", "base_dlc") && !CsSold("A", "b2"), "%s: wrong items on sale", when);
+        CHECK(CsSoldOutfit("A", 0) && !CsSoldOutfit("A", 1) && CsSoldOutfit("A", 2), "%s: wrong outfits on sale", when);
+    };
+    baseOnly("start");
+    for (int round = 0; round < 40; round++)            // more rounds than a seller list has room for
+    {
+        C0(0x00481940);                                 // the game's DLC load
+        CHECK(At<DWORD>(rec + 0xC) == 4 && At<DWORD>(rec + 0x138) == 4, "round %d: %u items, %u outfits", round, At<DWORD>(rec + 0xC), At<DWORD>(rec + 0x138));
+        CHECK(CsSold("A", "dlc_item") && CsSold("A", "dlc_item", 1) && CsSold("B", "dlc_item") && !CsSold("B", "dlc_item", 1)
+              && CsSold("A", "base_dlc") && !CsSold("A", "dlc_not_owned") && CsSold("A", "b0") && CsSold("A", "b1", 1), "round %d: wrong items", round);
+        CHECK(CsSoldOutfit("A", 0) && CsSoldOutfit("A", 1) && CsSoldOutfit("A", 2) && CsSoldOutfit("A", 3) && CsSoldOutfit("B", 3)
+              && !CsSoldOutfit("A", 4) && !CsSoldOutfit("A", 5), "round %d: wrong outfits", round);
+        int bad = 0;                                    // every row is complete, both directions agree
+        for (DWORD s = 0; s < 3; s++)
+            for (DWORD i = 0, r = rec + s * 0x133C; i < At<DWORD>(r + 0xC); i++)
+            {
+                DWORD* row = (DWORD*)(r + 0x13C + i * 0xC);
+                bad += !row[0] || !row[2];
+                for (DWORD k = 0; k < row[2]; k++)
+                {
+                    DWORD a[2] = {r, At<DWORD>(row[1] + k * 4)};
+                    bad += (Call(0x00820910, 0, 2, a) & 0xFF) != 1;
+                }
+            }
+        CHECK(bad == 0, "round %d: %d bad rows", round, bad);
+        DWORD arg = 0;
+        g_CsEmptied = false;
+        Call(0x00481980, 0, 1, &arg);                   // ... and unload
+        CHECK(g_CsEmptied, "round %d: DLC unloaded with the stores still full", round);
+        CHECK(At<DWORD>(0x056E2F18) == rec && !CsSold("A", "dlc_item"), "round %d: after the unload", round);
+        baseOnly("unloaded");
+    }
+
+    // limits: 255 items, 73 outfits per store, 16 stores per item
+    CsWorld();
+    g_NodeN = g_TextN = 0;
+    g_CsRoot = NewNode("Table");
+    static char name[80][16];
+    for (int i = 0; i < 80; i++) { snprintf(name[i], 16, "o%d", i); CsOutfit(name[i], 0xFF); }
+    st = CsStore("full");
+    for (int i = 0; i < 260; i++) CsSell(st, g_CsText[i]);
+    for (int i = 0; i < 80; i++) CsSellOutfit(st, name[i]);
+    static char stores[17][16];
+    for (int i = 0; i < 17; i++) { snprintf(stores[i], 16, "s%d", i); st = CsStore(stores[i]); CsSell(st, "b290"); CsSellOutfit(st, "base_outfit"); }
+    C1(parse, (DWORD)&pool);
+    rec = At<DWORD>(0x056E2F18);
+    CHECK(At<DWORD>(rec + 0xC) == 255 && CsSold("full", "b254") && !CsSold("full", "b255"), "full store: %u items", At<DWORD>(rec + 0xC));
+    CHECK(At<DWORD>(rec + 0x138) == 73 && CsSoldOutfit("full", 3 + 72) && !CsSoldOutfit("full", 3 + 73), "full store: %u outfits", At<DWORD>(rec + 0x138));
+    CHECK(At<BYTE>(rec + 0x133C) != 0 && At<DWORD>(rec + 0x133C + 0xC) == 1, "the store after the full one was overwritten");
+    CHECK(CsSold("s15", "b290") && !CsSold("s16", "b290") && At<DWORD>((DWORD)g_CsVariants[290] + 0x68) == 16
+          && At<DWORD>((DWORD)g_CsVariants[290] + 0x6C) == 0, "16 stores per item");
+    CHECK(At<DWORD>((DWORD)g_CsOutfits[0] + 0x60) == 16 && At<DWORD>((DWORD)g_CsOutfits[0] + 0x64) == 0, "16 stores per outfit");
+
+    TestUnlockStores(parse, (DWORD)&pool);
+    TestAutoUnlock(CallTarget(0x0071DC9D));
+    TestActivityRewards();
+    rec = At<DWORD>(0x056E2F18);
+
+    // a table that is missing
+    g_CsRoot = nullptr;
+    CHECK((C1(parse, (DWORD)&pool) & 0xFF) == 0 && At<DWORD>(0x056E2F18) == rec, "missing table");
+    for (int i = 0; i < int(sizeof FAKES / sizeof *FAKES); i++) memcpy((void*)FAKES[i].at, keep[i], 5);
+}
+
+// <run>\stores.txt, if it is there: a real game's tables as lines "I name owner variant|variant", "O name owner",
+// (owner 255 or a pack id; DLC table content after a line "D"), "S store", "i item", "o outfit" (tabs between fields).
+// "= store items outfits" at the end: what has to be on sale with packs 1..3 owned
+static void TestRealStores()
+{
+    char path[MAX_PATH];
+    snprintf(path, MAX_PATH, "%s\\stores.txt", g_Run);
+    FILE* f = fopen(path, "r");
+    if (!f) return;
+    Out("-- clothing stores, real tables\n");
+    static struct { char kind, a[100]; int owner, variants; } rows[3000];
+    int n = 0, dlc = 0;
+    char line[300];
+    while (n < 3000 && fgets(line, sizeof line, f))
+    {
+        line[strcspn(line, "\r\n")] = 0;
+        char* p = strtok(line, "\t");
+        if (!p) continue;
+        auto& r = rows[n++];
+        r.kind = *p;
+        if ((p = strtok(nullptr, "\t"))) strncpy(r.a, p, 99);
+        if ((p = strtok(nullptr, "\t"))) r.owner = atoi(p);
+        if ((p = strtok(nullptr, "\t"))) r.variants = atoi(p);
+    }
+    fclose(f);
+    static CsName names[1000];
+    static CsName* bucket = names;
+    static BYTE variants[1000][40 * 0x70], outfits[200][0x7C];
+    int outfitN = 0;
+    auto item = [&](decltype(rows[0])& r) {
+        DWORD k = At<DWORD>(CS_COUNT)++, at = CS_ITEMS + k * 0x7C;
+        memset((void*)at, 0, 0x7C);
+        At<DWORD>(at + 0x2C) = (DWORD)variants[k];
+        At<DWORD>(at + 0x30) = r.variants;
+        At<BYTE>(at + 0x78) = (BYTE)r.owner;
+        names[k] = {r.a, (short)k, 0};
+        names[k + 1] = {nullptr, -1, 0};
+    };
+    auto outfit = [&](decltype(rows[0])& r) {
+        DWORD o = (DWORD)outfits[outfitN++], head = At<DWORD>(CS_OUTFITS);
+        At<DWORD>(o + 4) = Hash(r.a);
+        At<BYTE>(o + 0x78) = (BYTE)r.owner;
+        if (!head) { At<DWORD>(CS_OUTFITS) = At<DWORD>(o + 0x70) = At<DWORD>(o + 0x74) = o; return; }
+        DWORD last = At<DWORD>(head + 0x74);
+        At<DWORD>(last + 0x70) = At<DWORD>(head + 0x74) = o;
+        At<DWORD>(o + 0x70) = head;
+        At<DWORD>(o + 0x74) = last;
+    };
+    At<DWORD>(CS_COUNT) = At<DWORD>(CS_OUTFITS) = 0;
+    At<CsName**>(CS_NAMES + 0x64) = &bucket;
+    memset((void*)0x061FEBE8, 0, 0x106F8);
+    g_NodeN = g_TextN = 0;
+    g_CsRoot = NewNode("Table");
+    XNode* st = nullptr;
+    int i = 0;
+    for (; i < n && rows[i].kind != 'D'; i++) if (rows[i].kind == 'I') item(rows[i]); else outfit(rows[i]);
+    dlc = i;
+    for (i = 0; i < n; i++)
+        if (rows[i].kind == 'S') st = CsStore(rows[i].a);
+        else if (rows[i].kind == 'i') CsSell(st, rows[i].a);
+        else if (rows[i].kind == 'o') CsSellOutfit(st, rows[i].a);
+    BYTE keep[5][5];
+    static const DWORD at[] = {0x00DB0B90, 0x00DAFBC0, 0x004819D0, 0x004818D0, 0x004819A0};
+    void* to[] = {(void*)FakeOpen, (void*)FakeClose, (void*)FakeNothing, (void*)FakeNothing, (void*)FakeNothing};
+    for (int k = 0; k < 5; k++) SetJmp(at[k], to[k], keep[k]);
+    C1(CallTarget(0x00829C2E), 0);
+    for (i = dlc; i < n; i++) if (rows[i].kind == 'I') item(rows[i]); else if (rows[i].kind == 'O') outfit(rows[i]);
+    for (DWORD k = 0; k < At<DWORD>(CS_COUNT); k++)      // the base tables' DLC content gets its pack id, here always 1
+        if (!At<BYTE>(CS_ITEMS + k * 0x7C + 0x78)) At<BYTE>(CS_ITEMS + k * 0x7C + 0x78) = 1;
+    for (int k = 0; k < outfitN; k++) if (!outfits[k][0x78]) outfits[k][0x78] = 1;
+    for (DWORD p = 1; p <= 3; p++)
+    {
+        At<BYTE>(0x061FEBE8 + p * 0x108 + 0x101) = (BYTE)p;
+        At<BYTE>(0x061FEBE8 + p * 0x108 + 0x103) = 3;
+    }
+    C0(0x00481940);
+    for (int k = 0; k < 5; k++) memcpy((void*)at[k], keep[k], 5);
+    for (i = 0; i < n; i++)
+        if (rows[i].kind == '=')
+        {
+            DWORD s = C1(0x00820E40, (DWORD)rows[i].a);
+            CHECK(s && At<int>(s + 0xC) == rows[i].owner && At<int>(s + 0x138) == rows[i].variants, "%s: %d items, %d outfits, expected %d, %d",
+                  rows[i].a, s ? At<int>(s + 0xC) : -1, s ? At<int>(s + 0x138) : -1, rows[i].owner, rows[i].variants);
+        }
+    Out("%u items, %d outfits, %u stores\n", At<DWORD>(CS_COUNT), outfitN, At<DWORD>(0x056E2F1C));
+}
+
 // ---- co-op world item index bits (coop.cpp) ------------------------------------------------
 // bit stream object (FUN_008802A0 clears it): +0 buffer, +4 capacity (bytes), +8 bytes written,
 // +0xC byte holding the open write bits, +0x10 write bit (u8), +0x14 bytes read, +0x18 byte holding
@@ -1127,10 +1945,199 @@ static void TestPersonalities()
     At<BYTE>(0x047BFAC8) = 0;
 }
 
+static const wchar_t* __cdecl GangText(const char* name, int);
+static const char* __cdecl SameText(const char* s);
+// ---- AI behaviours (behaviors.cpp): the game's own reader, finder and choice on made-up tables ----
+static XNode* g_BhRoot;
+static XNode* __cdecl BhOpen(const char*, void*, int) { return g_BhRoot; }
+static DWORD __cdecl BhZero() { return 0; }
+static void ReadBehaviors(int n, int weapons, int special)
+{
+    static char names[130][8];
+    const char* const* classes = (const char* const*)0x0118CDF8;
+    g_NodeN = 0;
+    g_BhRoot = NewNode("Table");
+    for (int i = 0; i < n; i++)
+    {
+        snprintf(names[i], 8, "B%03d", i);
+        XNode* b = AddChild(g_BhRoot, NewNode("Behavior"));
+        AddChild(b, NewNode("Name", names[i]));
+        AddChild(b, NewNode("combat_aggression", "4"));
+        XNode* h = AddChild(b, NewNode("Human_Description"));
+        for (int k = 0; k < weapons; k++) AddChild(AddChild(h, NewNode("human_elm")), NewNode("Weapon_Class", classes[i == special ? 13 : 0]));
+        AddChild(b, NewNode("Actions"));
+        AddChild(b, NewNode("Goals"));
+    }
+    At<DWORD>(0x04768F70) = 0;
+    Call(0x004F1920, 0, 0, nullptr);
+}
+static void TestBehaviors()
+{
+    Out("-- ai behaviours\n");
+    enum : DWORD { COUNT_B = 0x04768DC8, COUNT_W = 0x047635C0 };
+    const DWORD t = At<DWORD>(0x004F2493), w = At<DWORD>(0x004F1A5D);
+    CHECK(t != 0x047635C8 && w != 0x04762D00 && At<BYTE>(0x004F198B) == 127 && At<DWORD>(0x004F1A46) == 2048, "not raised: %08X %08X", t, w);
+    static const struct { DWORD at; void* to; } FAKES[] = {
+        {0x00DB0B90, (void*)BhOpen}, {0x00DAFBC0, (void*)FakeClose}, {0x004F1420, (void*)BhZero}, {0x004F1780, (void*)BhZero},
+        {0x0096E960, (void*)BhZero}, {0x009B9740, (void*)BhZero}, {0x00941300, (void*)BhZero}};
+    const int F = sizeof FAKES / sizeof *FAKES;
+    BYTE keep[F][5];
+    for (int i = 0; i < F; i++) SetJmp(FAKES[i].at, FAKES[i].to, keep[i]);
+    static BYTE human[0x2000], state[0x100], info[0x40];
+    At<DWORD>((DWORD)human + 0x1DA8) = (DWORD)state;
+    At<DWORD>((DWORD)human + 0xF0) = (DWORD)info;
+    DWORD& at = At<DWORD>((DWORD)human + 0x31C);
+    auto name = [&](DWORD i) { return (const char*)(t + i * 0x200 + 4); };
+
+    ReadBehaviors(44, 3, -1);                           // as in the game: nothing is added
+    CHECK(At<DWORD>(COUNT_B) == 44 && At<DWORD>(COUNT_W) == 132 && !strcmp(name(43), "B043"), "44: %u / %u", At<DWORD>(COUNT_B), At<DWORD>(COUNT_W));
+    ReadBehaviors(60, 5, 55);
+    CHECK(At<DWORD>(COUNT_B) == 61 && At<DWORD>(COUNT_W) == 300, "60: %u / %u", At<DWORD>(COUNT_B), At<DWORD>(COUNT_W));
+    int wrong = 0;
+    for (DWORD i = 0; i < 60; i++)
+    {
+        const DWORD at2 = i < 44 ? i : i + 1;
+        char n[8];
+        snprintf(n, 8, "B%03u", i);
+        if (strcmp(name(at2), n) || At<DWORD>(t + at2 * 0x200) != at2 || C1(0x004F15C0, (DWORD)n) != at2) wrong++;
+        for (DWORD k = 0; k < 5; k++) if (At<DWORD>(w + (i * 5 + k) * 0x10 + 0xC) != t + at2 * 0x200) wrong++;
+    }
+    CHECK(!wrong, "%d records or entries in the wrong place", wrong);
+    CHECK(!*name(44) && (At<BYTE>(t + 44 * 0x200 + 0x1FF) & 1) && C1(0x004F15C0, (DWORD)"no such") == 44, "number 44 isn't kept free");
+    // FUN_004F2470 (human, number): the behaviour itself; 44 and numbers past the end: the best one for the weapon
+    auto set = [&](DWORD n) { DWORD a[2] = {(DWORD)human, n}; at = 0; return Call(0x004F2470, 0, 2, a) & 0xFF; };
+    CHECK(set(43) == 1 && at == t + 43 * 0x200 && set(50) == 1 && at == t + 50 * 0x200 && At<DWORD>((DWORD)state + 0xE4) == 50, "set by number");
+    CHECK(set(44) == 0 && at == t + 56 * 0x200 && set(61) == 0 && at == t + 56 * 0x200, "none: %08X, not record 56", at);
+    // FUN_004F15A0 (human, number): the pointer only
+    auto point = [&](DWORD n) { DWORD a[2] = {(DWORD)human, n}; at = 1; Call(0x004F15A0, 0, 2, a); return at; };
+    CHECK(point(60) == t + 60 * 0x200 && point(44) == 1 && point(61) == 1 && point(2) == t + 0x400, "pointer by number");
+    ReadBehaviors(130, 1, -1);                          // too many: the rest is left out
+    CHECK(At<DWORD>(COUNT_B) == 127 && !strcmp(name(126), "B125"), "130: %u", At<DWORD>(COUNT_B));
+    for (int i = 0; i < F; i++) memcpy((void*)FAKES[i].at, keep[i], 5);
+    At<DWORD>(COUNT_B) = At<DWORD>(COUNT_W) = 0;
+}
+
+// ---- damage types from ammo.xtbl in <Damage_Resist> (content_resist.cpp): the game's own reader, then a hit at each place ----
+static DWORD g_DrPlayer, g_DrEdi, g_DrEbp, g_DrCall;
+static float g_DrFactor;
+static DWORD __cdecl DrPlayer() { return g_DrPlayer; }
+static void __declspec(naked) DrHit()                   // FUN_009DCDD0(player, 0) as the three places call it
+{
+    __asm
+    {
+        pushad
+        mov edi, g_DrEdi
+        mov ebp, g_DrEbp
+        push 0
+        push g_DrPlayer
+        call g_DrCall
+        add esp, 8
+        fstp g_DrFactor
+        popad
+        ret
+    }
+}
+static void TestDamageTypes()
+{
+    Out("-- damage types\n");
+    CHECK(CallTarget(0x0071D764) != 0x0071ADE0 && CallTarget(0x00968DCE) != 0x009DCDD0 && CallTarget(0x0096AA08) != 0x009DCDD0
+          && CallTarget(0x0096ADFF) != 0x009DCDD0, "not patched");
+    static const struct { DWORD at; void* to; } FAKES[] = {
+        {0x008491C0, (void*)GangText}, {0x00A73AF0, (void*)SameText}, {0x009D99C0, (void*)DrPlayer}};
+    BYTE keep[3][5];
+    for (int i = 0; i < 3; i++) SetJmp(FAKES[i].at, FAKES[i].to, keep[i]);
+    const DWORD table = At<DWORD>(0x0071A4F2), oldCount = At<DWORD>(0x04929C9C), oldAmmo = At<DWORD>(0x05CD39EC), oldAmmoN = At<DWORD>(0x05CD39E8);
+    static BYTE saved[8 * 0x100], player[0x3000];
+    memcpy(saved, (void*)table, sizeof saved);
+    // ammo {name, hash, flags}
+    static DWORD ammo[4][12];
+    static const char* const AMMO[] = {"XM25 Laser", "Stun Charge", "Bullet Pistol", "Bullet Incendiary"};
+    static const DWORD BITS[] = {0x60C, 8, 0xC, 0x10C};
+    for (int i = 0; i < 4; i++)
+    {
+        const DWORD a[3] = {(DWORD)AMMO[i], 0, 0xFFFFFFFF};
+        ammo[i][0] = (DWORD)AMMO[i]; Call(0x00DA2A90, (DWORD)&ammo[i][1], 3, a); ammo[i][2] = BITS[i];
+    }
+    At<DWORD>(0x05CD39EC) = (DWORD)ammo; At<DWORD>(0x05CD39E8) = 4;
+    static const struct { const char *source, *percent; } ALL[] = {
+        {"laser", "50"}, {"Laser", "80"}, {"Stun Charge", "100"}, {"penetrating", "50"}, {"bullet", "10"}, {"typo", "90"}, {"incendiary", "25"}};
+    const int N = sizeof ALL / sizeof *ALL;
+    for (int i = 0; i < N; i++)
+    {
+        g_NodeN = 0;
+        XNode* u = NewNode("Unlockable");
+        XNode* d = AddChild(AddChild(u, NewNode("Type")), NewNode("Damage_Resist"));
+        AddChild(d, NewNode("Source", ALL[i].source)); AddChild(d, NewNode("Resist_Percent", ALL[i].percent));
+        AddChild(u, NewNode("DisplayName", "x")); AddChild(u, NewNode("Description", "x")); AddChild(u, NewNode("Category", "Damage"));
+        AddChild(AddChild(u, NewNode("Image_Source")), NewNode("Filename", "x.tga")); AddChild(u, NewNode("Price", "1"));
+        BYTE* record = (BYTE*)table + i * 0x100;
+        memset(record, 0xCC, 0x100);
+        const DWORD a[3] = {(DWORD)"test", (DWORD)u, 0};
+        Call(0x0071D390, (DWORD)record, 3, a);
+        CHECK(*(int*)(record + 4) == 9 && *(int*)(record + 8) == (i == 4 ? 0 : -1) && !record[0xE0], "'%s': kind %d, source %d", ALL[i].source,
+              *(int*)(record + 4), *(int*)(record + 8));
+    }
+    At<DWORD>(0x04929C9C) = N;
+    g_DrPlayer = (DWORD)player;
+    for (int i = 0; i < 5; i++) ((float*)(player + 0x2758))[i] = 1;
+    static BYTE weapon[0x200], frame[0x40];
+    static DWORD hit[2];
+    hit[0] = (DWORD)weapon;
+    *(DWORD*)(frame + 0x24) = (DWORD)weapon;
+    auto take = [&](DWORD site, int a)                  // a = ammo, -1 = none
+    {
+        *(DWORD*)(weapon + 0x110) = a < 0 ? 0 : (DWORD)ammo[a];
+        g_DrCall = CallTarget(site);
+        g_DrEdi = site == 0x00968DCE ? (DWORD)hit : (DWORD)weapon;
+        g_DrEbp = (DWORD)frame;
+        DrHit();
+        return g_DrFactor;
+    };
+    auto near_ = [](float a, float b) { return fabsf(a - b) < 0.0001f; };
+    CHECK(take(0x00968DCE, 0) == 1, "nothing unlocked: %g", g_DrFactor);
+    for (int i = 0; i < N; i++) ((BYTE*)table)[i * 0x100 + 0xE0] = i != 1;
+    for (DWORD site : {0x00968DCEu, 0x0096AA08u, 0x0096ADFFu})
+    {
+        CHECK(near_(take(site, 0), 0.25f), "%08X laser: %g", site, g_DrFactor);          // laser 50 % x penetrating 50 %
+        CHECK(near_(take(site, 1), 0), "%08X stun gun: %g", site, g_DrFactor);
+        CHECK(near_(take(site, 2), 1), "%08X pistol: %g", site, g_DrFactor);
+        CHECK(near_(take(site, 3), 0.75f), "%08X incendiary: %g", site, g_DrFactor);
+        CHECK(near_(take(site, -1), 1), "%08X no ammo: %g", site, g_DrFactor);
+    }
+    ((BYTE*)table)[1 * 0x100 + 0xE0] = 1;               // the higher level counts, not both
+    CHECK(near_(take(0x00968DCE, 0), 0.1f), "laser 80 %%: %g", g_DrFactor);
+    ((float*)(player + 0x2758))[0] = 0.5f;              // on top of the game's own bullet resistance
+    CHECK(near_(take(0x00968DCE, 0), 0.05f) && near_(take(0x00968DCE, 2), 0.5f), "with bullet 50 %%: %g", g_DrFactor);
+    *(DWORD*)(frame + 0x24) = 0;
+    CHECK(near_(take(0x0096ADFF, 0), 0.5f), "explosion without a weapon: %g", g_DrFactor);
+    memcpy((void*)table, saved, sizeof saved);
+    At<DWORD>(0x04929C9C) = oldCount; At<DWORD>(0x05CD39EC) = oldAmmo; At<DWORD>(0x05CD39E8) = oldAmmoN;
+    for (int i = 0; i < 3; i++) memcpy((void*)FAKES[i].at, keep[i], 5);
+}
+
 // ---- spawn ranks (ranks.cpp): table + rotation counters moved; the game's lookup by name over 300 ranks ----
+static DWORD __cdecl RankNo() { return 0; }
 static void TestRanks()
 {
     Out("-- spawn ranks\n");
+    {
+        DWORD find = CallTarget(0x00BE9290), use = CallTarget(0x009D2BC5);
+        CHECK(find != 0x00B800B0 && CallTarget(0x00BE92BE) == find && CallTarget(0x00BE92EC) == find && use != 0x009B9A60, "rank log not patched");
+        CHECK(C1(find, (DWORD)"no_such_weapon") == 0 && C1(find, 0) == 0, "unknown rank weapon");
+        static const char* rank = "Test Rank";
+        static const char* shield = "RiotShield";
+        static const char* gun = "test_gun";
+        static BYTE info[0x40], who[0x100];
+        *(const char***)(info + 0x28) = &rank;
+        *(BYTE**)(who + 0xF0) = info;
+        DWORD a[2] = {(DWORD)who, (DWORD)&shield};
+        CHECK((Call(use, 0, 2, a) & 0xFF) == 1, "rank weapon that every character can use");
+        BYTE keep[5];
+        SetJmp(0x009B9A60, (void*)RankNo, keep);
+        a[1] = (DWORD)&gun;
+        CHECK((Call(use, 0, 2, a) & 0xFF) == 0 && (Call(use, 0, 2, a) & 0xFF) == 0, "rank weapon without animations");
+        memcpy((void*)0x009B9A60, keep, 5);
+    }
     DWORD t = At<DWORD>(0x00BE89C2), rot = At<DWORD>(0x00BE9500);
     CHECK(t != 0x05EB1A20 && rot != 0x05EB07D0 && At<DWORD>(0x00BE94E7) == t && At<DWORD>(0x00BE9513) == rot
           && At<DWORD>(0x00BE8FE2) == t && At<DWORD>(0x0100FA08) == 0x05EB1A38, "not moved: table %08X rot %08X", t, rot);
@@ -1269,6 +2276,62 @@ __declspec(naked) static void FakeDefLoadStub()         // ecx = pool, 3 stack a
         add esp, 16
         ret
     }
+}
+
+// gang styles: the game's loader and lookups, a base table past the old 20 and a DLC table that comes and goes
+static DWORD __cdecl StyleText(const char*) { return 1; }
+static void __fastcall StylePool(void*, void*, DWORD, DWORD, DWORD) {}
+static void TestGangStyles()
+{
+    Out("-- gang styles\n");
+    static const struct { DWORD at; void* to; } FAKES[] = {
+        {0x00DB0B90, (void*)FakeOpen}, {0x00DAFB50, (void*)FakeClose}, {0x00848FB0, (void*)StyleText}, {0x00DB4BD0, (void*)StylePool}};
+    BYTE keep[4][5];
+    for (int i = 0; i < 4; i++) SetJmp(FAKES[i].at, FAKES[i].to, keep[i]);
+    XNode* root = g_CsRoot;
+    DWORD chars = At<DWORD>(0x05EA4108), base = At<DWORD>(0x05EA410C);
+    At<DWORD>(0x05EA4108) = At<DWORD>(0x05EA410C) = 0;
+    static char names[130][16];
+    auto table = [&](int from, int to, const char* framework)
+    {
+        g_NodeN = 0;
+        g_CsRoot = NewNode("Table");
+        for (int i = from; i < to; i++)
+        {
+            snprintf(names[i], 16, "style%d", i);
+            XNode* c = AddChild(g_CsRoot, NewNode("category"));
+            AddChild(c, NewNode("Name", names[i])); AddChild(c, NewNode("Display_name", "x"));
+            if (i % 2) AddChild(AddChild(c, NewNode("Flags")), NewNode("Flag", "locked"));
+            if (framework) AddChild(c, NewNode("Framework", framework));
+        }
+        DWORD a[2] = {(DWORD)"x.xtbl", (DWORD)(framework ? framework : "main")};
+        Call(0x00BE8350, 0, 2, a);
+    };
+    auto find = [](int i) { return C1(0x00BE7500, (DWORD)names[i]); };
+    const DWORD T = At<DWORD>(0x00BE8417);
+    CHECK(T != 0x05EAE590, "table not moved");
+    table(0, 40, nullptr);
+    table(40, 42, "dlc2");
+    CHECK(At<DWORD>(0x05EA4110) == 42 && At<DWORD>(0x05EA4114) == 40, "%u styles, %u base", At<DWORD>(0x05EA4110), At<DWORD>(0x05EA4114));
+    int wrong = 0;
+    for (int i = 0; i < 42; i++)
+    {
+        DWORD h = Hash(names[i]), s = T + i * 0xC;
+        wrong += find(i) != s || C1(0x00BE74C0, h) != s || At<DWORD>(s) != h || (At<BYTE>(s + 9) & 1) != i % 2;
+    }
+    CHECK(!wrong, "%d styles wrong", wrong);
+    C1(0x00838C30, Hash(names[41]));                    // unlock
+    CHECK(!(At<BYTE>(T + 41 * 0xC + 9) & 1) && (At<BYTE>(T + 39 * 0xC + 9) & 1), "unlocked the wrong style");
+    C0(0x00BE7170);                                     // DLC unload
+    CHECK(At<DWORD>(0x05EA4110) == 40 && !find(40) && !find(41) && find(39) == T + 39 * 0xC, "DLC unload: %u", At<DWORD>(0x05EA4110));
+    table(40, 42, "dlc2");
+    CHECK(find(41) == T + 41 * 0xC, "DLC loaded again");
+    table(42, 130, "dlc3");
+    CHECK(At<DWORD>(0x05EA4110) == 127 && find(126) == T + 126 * 0xC && !find(127), "full: %u", At<DWORD>(0x05EA4110));
+    C0(0x00BE7170);
+    g_CsRoot = root;
+    At<DWORD>(0x05EA4108) = chars; At<DWORD>(0x05EA410C) = base;
+    for (int i = 0; i < 4; i++) memcpy((void*)FAKES[i].at, keep[i], 5);
 }
 
 static void TestDefinitionPools()
@@ -1410,6 +2473,193 @@ static void TestHomieSave()
     At<DWORD>(COUNT_) = keepCount;
     At<DWORD>(TOTAL) = keepTotal;
 }
+
+// ---- level rewards for saves past the level (content_levels.cpp) -----------------------------
+// A save is loaded with the game's own functions: every entry cleared, then the bits of the hashes the save has; after
+// that the patched handler of the last save section.
+static void __cdecl FakeCheck() {}
+static int g_LastLoads;
+static void __cdecl FakeLastLoad() { g_LastLoads++; }
+static void TestLevelRewards()
+{
+    Out("-- level rewards\n");
+    const DWORD LEVELS = 0x048B78D8, COUNT_ = 0x048B78C0, ENTRIES = 0x04929C9C, QUEUED = 0x04929690, SECTION31 = 0x0118F4D8;
+    CHECK(At<DWORD>(SECTION31) != 0x00B95CB0 && CallTarget(0x0060DEC6) != 0x0071BA40, "not patched");
+    if (At<DWORD>(SECTION31) == 0x00B95CB0) return;
+    DWORD table = At<DWORD>(0x0071A4F2), queue = At<DWORD>(0x0071BB59);
+    BYTE keep[5], keepLast[5];
+    SetJmp(0x0101E3A0, (void*)FakeCheck, keep);         // the copy protection's check inside FUN_0071BAA0
+    SetJmp(0x00837EE0, (void*)FakeLastLoad, keepLast);  // what the last section loads needs the running game
+    static BYTE player[0x3000];
+    DWORD keepPlayer = At<DWORD>(0x05A3637C);
+    At<DWORD>(0x05A3637C) = (DWORD)player;
+
+    // entries: 0..9 the game's own, 10.. added ones
+    enum { OLD0, OLD1, OLD2, OLD3, OLD4, OWNED_BOUGHT = 5, FIRST_LEVEL = 10, SALE2, FREE2, FREE3, FREE4, FREE5, SALE4, SALE5, NOT_OWNED, TAKEN, HIGH_, N };
+    static const char* const NAMES[N] = {"old0", "old1", "old2", "old3", "old4", "bought", "x6", "x7", "x8", "x9", "first_level", "sale2",
+                                         "free_step1", "free_step2", "free_step3", "free_step4", "sale4", "sale5", "not_owned", "taken", "high"};
+    auto e = [&](int i) { return (BYTE*)(table + i * 0x100); };
+    static BYTE keepTable[N * 0x100];
+    memcpy(keepTable, e(0), sizeof keepTable);
+    DWORD keepCount = At<DWORD>(ENTRIES);
+    memset(e(0), 0, N * 0x100);
+    for (int i = 0; i < N; i++)
+    {
+        *(DWORD*)e(i) = Hash(NAMES[i]);
+        *(DWORD*)(e(i) + 4) = 0xD;                      // a kind that does nothing when given
+        *(DWORD*)(e(i) + 0xF0) = 9999;
+        e(i)[0xFC] = 0xFF;
+    }
+    for (int i = FREE2; i <= FREE5; i++) *(DWORD*)(e(i) + 0xF0) = 0;
+    *(DWORD*)(e(NOT_OWNED) + 0xF8) = *(DWORD*)(e(TAKEN) + 0xF8) = 1;
+    e(NOT_OWNED)[0xFC] = e(TAKEN)[0xFC] = 0;
+    At<DWORD>(ENTRIES) = N;
+
+    // levels 1..6 (records 0..5), the hashes through the patched lookup of the table's parser
+    static DWORD lists[6][20];
+    static BYTE keepLevels[6 * 0x64];
+    memcpy(keepLevels, (void*)LEVELS, sizeof keepLevels);
+    DWORD keepLevelCount = At<DWORD>(COUNT_);
+    auto find = (void (__cdecl*)(DWORD*, const char*))CallTarget(0x0060DEC6);
+    auto level = [&](int r, std::initializer_list<const char*> names)
+    {
+        DWORD rec = LEVELS + r * 0x64, n = 0;
+        for (const char* s : names)
+        {
+            DWORD h = 0;
+            find(&h, s);
+            CHECK((h == INVALID) == !strcmp(s, "nonsense"), "lookup of %s", s);
+            if (h != INVALID) lists[r][n++] = h;
+        }
+        At<DWORD>(rec + 8) = (DWORD)lists[r];
+        At<DWORD>(rec + 0xC) = 20;
+        At<DWORD>(rec + 0x10) = n;
+    };
+    level(0, {"first_level"});
+    level(1, {"old1", "sale2", "free_step1", "nonsense"});
+    level(2, {"old2", "bought", "free_step2", "not_owned"});
+    level(3, {"old3", "sale4", "free_step3", "sale2", "taken"});
+    level(4, {"old4", "sale5", "free_step4"});
+    level(5, {"high"});
+    At<DWORD>(COUNT_) = 6;
+    lists[3][19] = 0x12345678;                          // of a mod that is gone: no entry has it
+    At<DWORD>(LEVELS + 3 * 0x64 + 0x10) = 20;
+
+    // the save: what the game's level-ups up to a level leave behind, hashes only of what was known then
+    typedef void (__cdecl* LoadFn)(BYTE*, DWORD);
+    static BYTE save[0x1AA00];
+    struct Bits { BYTE* p; DWORD size; void* owner; BYTE x[4]; };
+    auto clear = [&] { C0(0x0071E9A0); };
+    auto load = [&](int stored, bool addedKnown, bool allGiven, DWORD full)
+    {
+        static DWORD hashes[350];
+        static BYTE bits[3][0x2C];
+        memset(bits, 0, sizeof bits);
+        for (int i = 0; i < 350; i++) hashes[i] = INVALID;
+        auto set = [&](int i, bool u, bool a, bool n)
+        {
+            hashes[i] = *(DWORD*)e(i);
+            if (u) bits[0][i >> 3] |= 1 << (i & 7);
+            if (a) bits[1][i >> 3] |= 1 << (i & 7);
+            if (n) bits[2][i >> 3] |= 1 << (i & 7);
+        };
+        for (int i = 0; i < FIRST_LEVEL; i++) set(i, false, i >= OLD1 && i <= stored && i <= OLD4, false);
+        if (stored >= 2) set(OWNED_BOUGHT, true, true, false);
+        if (addedKnown) for (int i = FIRST_LEVEL; i < N; i++) set(i, false, false, false);
+        if (allGiven) for (int i = SALE2; i <= SALE5; i++) set(i, i != SALE2, true, false);
+        if (allGiven) set(TAKEN, true, true, false);
+        Bits b[3];
+        for (int k = 0; k < 3; k++) b[k] = {bits[k], 0x2C, nullptr, {}};
+        clear();
+        At<int>((DWORD)player + 0x1ED8) = stored;
+        DWORD a[] = {(DWORD)hashes, (DWORD)&b[0], (DWORD)&b[1], (DWORD)&b[2], 350};
+        // __thiscall helper inside: ecx = list of unknown hashes
+        ((void (__cdecl*)(DWORD, DWORD, DWORD, DWORD, DWORD))0x0071EAE0)(a[0], a[1], a[2], a[3], a[4]);
+        ((LoadFn)At<DWORD>(SECTION31))(save, full);
+    };
+    auto state = [&](int i) { return e(i)[0xE0] * 100 + e(i)[0xE1] * 10 + e(i)[0xE2]; };
+    static BYTE before[N * 0x100];
+
+    // the level is stored from 0: 3 = "level 4"
+    for (int known = 0; known < 2; known++)             // never seen / saved locked by an earlier try
+    {
+        int loads = g_LastLoads;
+        load(3, known != 0, false, 1);
+        CHECK(g_LastLoads == loads + 1, "the game's own handler didn't run");
+        CHECK(state(SALE2) == 11 && state(SALE4) == 11, "known %d: sale2 %d, sale4 %d", known, state(SALE2), state(SALE4));
+        CHECK(state(FREE2) == 11 && state(FREE3) == 11 && state(FREE4) == 11, "known %d: free ones not waiting", known);
+        CHECK(state(FREE5) == 0 && state(SALE5) == 0 && state(HIGH_) == 0, "known %d: a level that isn't reached", known);
+        CHECK(state(FIRST_LEVEL) == 0, "known %d: record 0", known);
+        CHECK(state(OLD0) == 0 && state(OLD1) == 10 && state(OLD2) == 10 && state(OLD3) == 10 && state(OLD4) == 0
+              && state(OWNED_BOUGHT) == 110, "known %d: the save's own entries changed", known);
+        CHECK(state(NOT_OWNED) == 0 && state(TAKEN) == 0, "known %d: DLC that isn't owned", known);
+        CHECK(At<DWORD>(QUEUED) == 3, "known %d: %u given", known, At<DWORD>(QUEUED));
+        // given in the game's order: the first, then the last one moves into its place
+        DWORD* q = (DWORD*)queue;
+        int order[3];
+        for (int n = 3, k = 0; n; k++) { order[k] = (q[0] - table) / 0x100; q[0] = q[--n]; }
+        CHECK(order[0] == FREE2 && order[1] == FREE3 && order[2] == FREE4, "known %d: steps given as %d %d %d", known, order[0], order[1], order[2]);
+    }
+    load(4, false, false, 1);
+    {
+        DWORD* q = (DWORD*)queue;
+        int bad = At<DWORD>(QUEUED) != 4;
+        for (int n = 4, k = 0; n && !bad; k++) { bad += q[0] != (DWORD)e(FREE2 + k); q[0] = q[--n]; }
+        CHECK(!bad && state(SALE5) == 11, "four steps");
+    }
+
+    // everything given or on sale already, a new game's level, a restart from a checkpoint, no player: nothing changes
+    static const struct { int stored; bool given; DWORD full; const char* what; } SAME[] = {
+        {3, true, 1, "complete save"}, {0, false, 1, "level 1"}, {3, false, 0, "checkpoint"}, {3, false, 0xFFFFFF00, "checkpoint, dirty argument"}};
+    for (auto& t : SAME)
+    {
+        load(t.stored, true, t.given, 0);
+        memcpy(before, e(0), sizeof before);
+        ((LoadFn)At<DWORD>(SECTION31))(save, t.full);
+        CHECK(!memcmp(before, e(0), sizeof before) && At<DWORD>(QUEUED) == 0, "%s: something was changed", t.what);
+    }
+    load(3, true, true, 1);
+    CHECK(e(TAKEN)[0xFD] == 1 && state(TAKEN) == 0, "DLC taken away while loading came back");
+    load(3, false, false, 1);
+    memcpy(before, e(0), sizeof before);
+    ((LoadFn)At<DWORD>(SECTION31))(save, 1);
+    CHECK(!memcmp(before, e(0), sizeof before) && At<DWORD>(QUEUED) == 3, "given twice");
+    // more than the table has levels; a respect table without content
+    load(49, false, false, 1);
+    CHECK(state(HIGH_) == 11, "last level");
+    At<DWORD>(COUNT_) = 0;
+    load(3, false, false, 1);
+    CHECK(state(SALE2) == 0 && At<DWORD>(QUEUED) == 0, "no levels");
+    At<DWORD>(COUNT_) = 6;
+    At<DWORD>(0x05A3637C) = 0;
+    ((LoadFn)At<DWORD>(SECTION31))(save, 1);
+    CHECK(state(SALE2) == 0, "no player");
+
+    // the same as the game's own level-ups: levels 2..4 through FUN_0060DC80's call
+    At<DWORD>(0x05A3637C) = (DWORD)player;
+    load(3, false, false, 1);
+    memcpy(before, e(0), sizeof before);
+    load(3, false, false, 0);
+    auto unlock = (void (__cdecl*)(const DWORD*, DWORD, DWORD))0x0071BAA0;
+    for (int r = 1; r <= 3; r++)
+        for (DWORD k = 0; k < At<DWORD>(LEVELS + r * 0x64 + 0x10); k++)
+        {
+            BYTE* x = nullptr;
+            for (int i = 0; i < N; i++) if (*(DWORD*)e(i) == lists[r][k]) x = e(i);
+            if (x && !x[0xE0] && !x[0xE1] && *(DWORD*)(x + 0xF8) != 1) unlock(&lists[r][k], 0, 0);
+        }
+    CHECK(!memcmp(before, e(0), sizeof before), "not what a level-up does");
+
+    clear();
+    memcpy(e(0), keepTable, sizeof keepTable);
+    memcpy((void*)LEVELS, keepLevels, sizeof keepLevels);
+    At<DWORD>(ENTRIES) = keepCount;
+    At<DWORD>(COUNT_) = keepLevelCount;
+    At<DWORD>(0x05A3637C) = keepPlayer;
+    memcpy((void*)0x0101E3A0, keep, 5);
+    memcpy((void*)0x00837EE0, keepLast, 5);
+}
+
 
 static void TestDocumentNames()
 {
@@ -1824,7 +3074,7 @@ static void TestTexts(NeedFn need)
 static const DWORD GARAGE_POOL = 0x012F0E68, REWARD_POOL = 0x012F0EB8, GARAGE = 0x048A92A0, G_SECTION = 0x0118F498;
 static const DWORD G_COUNT = 0x191D8, G_RECS = 0x191DC, G_SAVE_SIZE = 0x1A8E8, G_BUFFER_SIZE = 0x1AA00;
 struct FakeFile { char name[32]; int size; BYTE data[0x20000]; };
-static FakeFile g_Files[8];
+static FakeFile g_Files[24];
 static int g_FileWrites;
 static FakeFile* FindFile(const char* name, bool make = false)
 {
@@ -1934,6 +3184,428 @@ static BYTE* ReadSaveFile(int slot)                                             
     CHECK(r == 0xFFFFFFFF && out && size[0] == (int)G_SAVE_SIZE, "save %d not read: %08X", slot, r);
     return out;
 }
+// an added car whose files are missing is left out, the cars after it stay. Nodes are numbers from 1, the document is 1000
+static const DWORD CARS = 245;
+static char g_Taken[2][256];
+static void* __cdecl NodeFirst(void* doc, const char*) { return (void*)((DWORD)doc == 1000 ? 1 : 0); }
+static void* __cdecl NodeNext(void*, void* n, const char*) { return (void*)((DWORD)n < CARS ? (DWORD)n + 1 : 0); }
+static const char* __cdecl NodeName(void* n, const char*) { static char s[16]; _snprintf(s, 16, "car%u", (DWORD)n); return s; }
+static char __cdecl CarFileExists(const char* f) { return strcmp(f, "car106_veh.xtbl") && strcmp(f, "car108.xtbl"); }
+static int __declspec(naked) __cdecl CallFilter(DWORD, DWORD, DWORD)     // (stub, node, document)
+{
+    __asm { push esi
+            push edi
+            push ebp
+            mov eax, [esp + 0x10]
+            mov esi, [esp + 0x14]
+            mov edi, [esp + 0x18]
+            mov ebp, edi
+            push 0x0112088C
+            push 0x0112088C
+            call eax
+            add esp, 8
+            pop ebp
+            pop edi
+            pop esi
+            ret }
+}
+static void __cdecl LoadCars(void*)
+{
+    static const DWORD SITES[2] = {0x00ACE774, 0x00ACD5C5};
+    for (int k = 0; k < 2; k++)
+        for (DWORD n = 1; n <= CARS; n++) g_Taken[k][n] = CallFilter(CallTarget(SITES[k]), n, 1000) == 0;
+}
+static void __cdecl UnloadCars(void*) {}
+static void TestMissingCar()
+{
+    static const struct { DWORD at; void* to; } FAKES[] = {
+        {0x00ACD980, (void*)LoadCars}, {0x00AC8990, (void*)UnloadCars}, {0x00DAFBD0, (void*)NodeFirst},
+        {0x00DAFBE0, (void*)NodeNext}, {0x00DAFC00, (void*)NodeName}, {0x00DAD2C0, (void*)CarFileExists}};
+    BYTE keep[(sizeof FAKES / sizeof *FAKES)][5];
+    for (int i = 0; i < int(sizeof FAKES / sizeof *FAKES); i++) SetJmp(FAKES[i].at, FAKES[i].to, keep[i]);
+    DWORD none = 0;
+    C1(At<DWORD>(0x011906DC), (DWORD)&none);
+    C1(At<DWORD>(0x011906D8), (DWORD)&none);            // the DLC pass, then the added cars'
+    for (int k = 0; k < 2; k++)
+        for (DWORD n = 1; n <= CARS; n++)      // 132 of those that have their files: no more fit in the game's buffer
+            CHECK(!!g_Taken[k][n] == (n > 104 && n != 106 && n != 108 && n <= 104 + 2 + 132), "collector %d: car %u %s", k, n, g_Taken[k][n] ? "taken" : "left out");
+    C1(At<DWORD>(0x011906DC), (DWORD)&none);
+    for (int i = 0; i < int(sizeof FAKES / sizeof *FAKES); i++) memcpy((void*)FAKES[i].at, keep[i], 5);
+}
+// added cars by name: a vehicle table that changes between saving and loading
+struct FakeCar { BYTE info[0x40]; BYTE variants[4 * 0x78]; };
+static FakeCar g_Cars[16];                              // slots 121..136
+static const BYTE* __cdecl FakeCarInfo(DWORD slot)
+{
+    slot = (WORD)slot - 121;
+    return slot < 16 && At<DWORD>((DWORD)g_Cars[slot].info + 0x18) ? g_Cars[slot].info : nullptr;
+}
+static void PutCar(WORD slot, DWORD car, const char* variants)      // variants: one letter each, in order
+{
+    FakeCar& c = g_Cars[slot - 121];
+    memset(&c, 0, sizeof c);
+    At<DWORD>((DWORD)c.info + 0x18) = car;
+    if (!car) return;
+    At<DWORD>((DWORD)c.info + 0x24) = strlen(variants);
+    At<void*>((DWORD)c.info + 0x28) = c.variants;
+    for (DWORD i = 0; variants[i]; i++)
+    {
+        At<DWORD>((DWORD)c.variants + i * 0x78 + 4) = 0xF0000000 + variants[i];
+        At<WORD>((DWORD)c.variants + i * 0x78 + 0xC) = (WORD)i;
+    }
+}
+static void SetShown(DWORD serial, WORD shown)
+{
+    DWORD head = At<DWORD>(GARAGE), r = head;
+    for (int i = 0; r && i < 200; i++, r = At<DWORD>(r + 0x7C)) if (At<DWORD>(r + 8) == serial) At<WORD>(r + 0x12) = shown;
+}
+// the car with this serial: slot, variant and shown variant as expected, the rest as AddCar made it; slot 0 = not there
+static void IsCar(const char* what, DWORD serial, WORD slot, WORD variant = 0, WORD shown = 0)
+{
+    DWORD head = At<DWORD>(GARAGE), r = head, found = 0;
+    for (int i = 0; r && i < 200; i++)
+    {
+        if (At<DWORD>(r + 8) == serial && !found++ && slot)
+        {
+            CHECK(At<WORD>(r + 0xE) == slot && At<WORD>(r + 0x10) == variant && At<WORD>(r + 0x12) == shown, "%s: car %u is %u / %u / %u, not %u / %u / %u",
+                  what, serial, At<WORD>(r + 0xE), At<WORD>(r + 0x10), At<WORD>(r + 0x12), slot, variant, shown);
+            CHECK(At<DWORD>(r + 0x50) == 9 && At<BYTE>(r + 0x15) == (BYTE)serial && At<BYTE>(r + 0x1D) == (BYTE)(serial + 8)
+                  && At<BYTE>(r + 0x54) == (BYTE)(serial * 3), "%s: car %u lost its parts", what, serial);
+        }
+        r = At<DWORD>(r + 0x7C);
+        if (r == head) break;
+    }
+    CHECK(found == (slot ? 1u : 0u), "%s: car %u is there %u times", what, serial, found);
+}
+static bool FileHas(const char* name, const char* text)
+{
+    FakeFile* f = FindFile(name);
+    if (!f) return false;
+    f->data[f->size] = 0;
+    return strstr((char*)f->data, text) != nullptr;
+}
+static void __cdecl EmptyWorld() { C1(0x005F7D00, GARAGE); }
+static void TestGarageNames(DWORD dlcCars)              // dlcCars in front: 1 = all in the save, 20 = the added cars are past it
+{
+    static BYTE a[G_BUFFER_SIZE], b[G_BUFFER_SIZE];
+    BYTE keep[2][5];
+    SetJmp(0x00AC0970, FakeCarInfo, keep[0]);
+    SetJmp(0x005F61E0, EmptyWorld, keep[1]);
+    auto newWorld = [] { Call(CallTarget(0x007073B9), 0, 0, nullptr); };
+    CHECK(CallTarget(0x007073B9) != 0x005F61E0, "garage clear call not patched");
+    memset(g_Cars, 0, sizeof g_Cars);
+    enum { A = 0xA1111111, B = 0xB2222222, C = 0xC3333333, D = 0xD4444444 };
+    PutCar(121, A, "xy"); PutCar(122, B, "xyz"); PutCar(123, C, "xyz");
+    newWorld();
+    for (DWORD i = 0; i < dlcCars; i++) AddCar(0x68, 1, 700 + i, 9, 0x60);
+    AddCar(121, 1, 801, 9, 0x60); AddCar(122, 2, 802, 9, 0x60); AddCar(123, 1, 803, 9, 0x60); AddCar(123, 0, 804, 9, 0x60);
+    SetShown(801, 0xFFFF); SetShown(802, 1); SetShown(803, 1); SetShown(804, 2);
+    SaveGarage(a); WriteSave(13, a);
+    CHECK(FileHas("sr3save_13.garage", "name=007A:0002:B2222222:F000007A") && !FileHas("sr3save_13.garage", "away="), "names not written");
+    LoadGarage(ReadSaveFile(13));
+    IsCar("same mods", 801, 121, 1, 0xFFFF); IsCar("same mods", 802, 122, 2, 1); IsCar("same mods", 804, 123, 0, 2);
+
+    // A removed, D in B's old slot, C with its variants in another order and without y
+    PutCar(121, B, "xyz"); PutCar(122, D, "xyz"); PutCar(123, 0, ""); PutCar(125, C, "zwx");
+    newWorld();
+    BYTE* f = ReadSaveFile(13);
+    LoadGarage(f);
+    CHECK(!memcmp(f, a, G_SAVE_SIZE), "buffer changed by loading");
+    CHECK(At<DWORD>(GARAGE + 4) == dlcCars + 2, "%u cars", At<DWORD>(GARAGE + 4));
+    IsCar("other mods", 801, 0); IsCar("other mods", 802, 121, 2, 1); IsCar("other mods", 803, 0); IsCar("other mods", 804, 125, 2, 0);
+    LoadGarage(a); IsCar("checkpoint", 802, 121, 2, 1); IsCar("checkpoint", 803, 0);
+
+    // saved without A: kept in the file, also through a second save, and back with the mod
+    SaveGarage(b); WriteSave(14, b);
+    CHECK(FileHas("sr3save_14.garage", "away=") && FileHas("sr3save_14.garage", "name=0079:0002:B2222222:F000007A"), "missing cars not kept");
+    newWorld(); LoadGarage(ReadSaveFile(14)); SaveGarage(b); WriteSave(14, b);
+    PutCar(126, A, "yx"); PutCar(125, C, "xyz");
+    newWorld(); LoadGarage(ReadSaveFile(14));
+    CHECK(At<DWORD>(GARAGE + 4) == dlcCars + 4, "back: %u cars", At<DWORD>(GARAGE + 4));
+    IsCar("back", 801, 126, 0, 0xFFFF); IsCar("back", 802, 121, 2, 1); IsCar("back", 803, 125, 1, 1); IsCar("back", 804, 125, 0, 2);
+    static BYTE list[200 * 0x80];
+    DWORD n = GarageList(list), r = At<DWORD>(GARAGE);
+    for (DWORD i = 1; i < n; i++) CHECK(At<DWORD>((DWORD)list + i * 0x80) > At<DWORD>((DWORD)list + (i - 1) * 0x80), "back: car %u isn't in its place", At<DWORD>((DWORD)list + i * 0x80));
+    for (DWORD i = 0; i < n; i++, r = At<DWORD>(r + 0x7C)) CHECK(At<DWORD>(At<DWORD>(r + 0x7C) + 0x78) == r, "garage list broken at car %u", i);
+    CHECK(r == At<DWORD>(GARAGE), "garage list isn't a ring");
+    SaveGarage(b); WriteSave(14, b);
+    CHECK(!FileHas("sr3save_14.garage", "away="), "cars both back and away");
+
+    // a new game doesn't get the missing cars of the one before
+    PutCar(126, 0, "");
+    newWorld(); LoadGarage(ReadSaveFile(14)); IsCar("missing again", 801, 0);
+    newWorld(); SaveGarage(b); WriteSave(14, b);
+    CHECK(!FileHas("sr3save_14.garage", "away=") && !FileHas("sr3save_14.garage", "name="), "new game has cars of the old one");
+
+    // without its file a save loads by number
+    strcpy(FindFile("sr3save_13.garage")->name, "elsewhere");
+    f = ReadSaveFile(13);
+    newWorld(); LoadGarage(f);
+    if (dlcCars == 1) { IsCar("no file", 801, 121, 1, 0xFFFF); IsCar("no file", 802, 122, 2, 1); }
+    memset(FindFile("elsewhere"), 0, 40);
+    newWorld();
+    memcpy((void*)0x00AC0970, keep[0], 5); memcpy((void*)0x005F61E0, keep[1], 5);
+}
+// ---- gang vehicles (content_gangcars.cpp): the game's own table parser, sort, save section and vehicle lookups. Added cars
+// are registered after the table was read, move to other slots and disappear.
+static DWORD VehicleAt(DWORD slot) { return At<DWORD>(0x00AC0996) + slot * 0xB80; }
+static DWORD PutVehicle(DWORD slot, const char* name, const wchar_t* text = L"x", const char* variant = "saints")      // name null: empty slot
+{
+    static BYTE variants[256][2 * 0x78];
+    DWORD v = VehicleAt(slot);
+    memset((void*)v, 0, 0xB80);
+    if (!name) return 0;
+    At<DWORD>(v + 0x18) = Hash(name);
+    At<BYTE>(v + 0x1C) = 0xFF;
+    At<DWORD>(v + 0x24) = 2;
+    At<void*>(v + 0x28) = variants[slot];
+    At<DWORD>((DWORD)variants[slot] + 4) = Hash("average");
+    At<DWORD>((DWORD)variants[slot] + 0x78 + 4) = Hash(variant);
+    At<WORD>((DWORD)variants[slot] + 0x78 + 0xC) = 1;
+    wcscpy((wchar_t*)(v + 0x432), text);
+    At<BYTE>(v + 0x874) = 0x80;
+    return v;
+}
+static XNode* g_GangRoot;
+static XNode* __cdecl GangOpen(const char*, void*, int) { return g_GangRoot; }
+static DWORD g_GangLook[4] = {1, 2, 3, 4};
+static DWORD* __cdecl GangLook(const char*) { return g_GangLook; }
+static BYTE g_GangMessage[0x28];
+static void __fastcall GangMessage(void*, void*, void* to, DWORD n) { memcpy(to, g_GangMessage, n); }
+static const char* __cdecl SameText(const char* s) { return s; }
+static const char* __fastcall PoolText(void*, void*, const char* s, DWORD, DWORD) { return s; }
+static DWORD* __cdecl GangLookByHash(DWORD hash) { return hash == 0xBAD ? nullptr : hash == 0x600D ? g_GangLook + 2 : g_GangLook; }
+static int __cdecl GangAction(const char* name) { return atoi(name); }
+static const wchar_t* __cdecl GangText(const char* name, int) { static wchar_t w[32]; swprintf(w, 32, L"%hs", name); return w; }
+// what the gang does with the choices (content_gangfix.cpp)
+static int g_Gestures[3], g_GestureN;
+static void __cdecl SeenGesture(BYTE*, int, BYTE*, int, int, int, int action, int, int, int, int) { g_Gestures[g_GestureN++ % 3] = action; }
+static BYTE __cdecl PlayerAt(BYTE* human) { return human[0]; }
+static int __cdecl AnyAnim(DWORD set, int) { return set == 0x77 ? 5 : -1; }
+static void __declspec(naked) JustReturn() { __asm ret }
+static void Greet(DWORD at, BYTE* member, BYTE* player)
+{
+    __asm {
+        push ebx
+        push esi
+        mov eax, at
+        mov esi, member
+        mov ebx, player
+        call eax
+        pop esi
+        pop ebx
+    }
+}
+static void TestGangFixes(DWORD car, WORD slot)
+{
+    const DWORD CHOSEN = 0x05708970, SIGN = 0x0570896C;
+    const DWORD old[4] = {At<DWORD>(CHOSEN), At<DWORD>(SIGN), At<DWORD>(0x05707E1C), At<DWORD>(0x05707E24)};
+    DWORD out = 0, args[2] = {(DWORD)&out, 0};
+    At<DWORD>(CHOSEN) = car;
+    Call(0x00838BE0, 0, 2, args);
+    CHECK(out == (slot | 1u << 16), "chosen gang vehicle: %08X, not slot %u in the saints variant", out, slot);
+    At<DWORD>(CHOSEN) = 0;
+    Call(0x00838BE0, 0, 2, args);
+    CHECK(out == 0xFFFFFFFF, "no gang vehicle: %08X", out);
+
+    static const struct { DWORD at; void* to; } FAKES[] = {
+        {0x00952990, (void*)SeenGesture}, {0x0091E7F0, (void*)PlayerAt}, {0x0049CFB0, (void*)AnyAnim}, {0x00519AE9, (void*)JustReturn}, {0x00519AB8, (void*)JustReturn}};
+    BYTE keep[5][5];
+    for (int i = 0; i < 5; i++) SetJmp(FAKES[i].at, FAKES[i].to, keep[i]);
+    static BYTE member[0x2000], player[0x2000], anim[0x20];
+    static int insults[2][4] = {{900}, {2000}};
+    player[0] = 1; At<DWORD>((DWORD)member + 0xD24) = (DWORD)anim; At<DWORD>((DWORD)anim + 0x10) = 0x77;
+    At<DWORD>(0x05707E1C) = (DWORD)insults; At<DWORD>(0x05707E24) = 2;
+    const DWORD signs = At<DWORD>(0x05708980), was = At<DWORD>(signs + 4);
+    At<DWORD>(SIGN) = signs;
+    auto gesture = [&](int insult, int action = -1)
+    {
+        const DWORD a[11] = {(DWORD)member, (DWORD)insult, (DWORD)player, 1, 1, 0, (DWORD)action, 0, 0, 0, 0};
+        g_GestureN = 0;
+        Call(CallTarget(0x00519AD2), 0, 11, a);
+        return g_GestureN == 1 ? g_Gestures[0] : -99;
+    };
+    CHECK(CallTarget(0x00515A62) == CallTarget(0x00519AD2) && CallTarget(0x005158F4) == CallTarget(0x00519AD2), "gesture calls");
+    At<int>(signs + 4) = 2000;                          // an insult that a mod added
+    CHECK(gesture(1) == 2000 && gesture(0) == -1 && gesture(1, 7) == 7, "chosen insult: %d %d %d", gesture(1), gesture(0), gesture(1, 7));
+    Greet(At<DWORD>(0x00519C54 + 5 * 4), member, player);
+    CHECK(gesture(0) == 2000 && gesture(0) == -1, "greeting with the chosen sign, once");
+    At<int>(signs + 4) = 950;                           // a compliment
+    CHECK(gesture(0) == 950 && gesture(1) == -1, "chosen compliment");
+    member[0x1CA8] = 2;                                 // another gang
+    Greet(At<DWORD>(0x00519C54 + 5 * 4), member, player);
+    CHECK(gesture(0) == -1, "another gang uses the sign");
+    member[0x1CA8] = 0;
+    At<DWORD>((DWORD)anim + 0x10) = 0x78;               // a character without that animation
+    CHECK(gesture(0) == -1, "sign without an animation");
+    At<DWORD>(signs + 4) = was;
+    for (int i = 0; i < 5; i++) memcpy((void*)FAKES[i].at, keep[i], 5);
+    At<DWORD>(CHOSEN) = old[0]; At<DWORD>(SIGN) = old[1]; At<DWORD>(0x05707E1C) = old[2]; At<DWORD>(0x05707E24) = old[3];
+}
+
+static void TestGangCars()
+{
+    enum : DWORD { CHOSEN = 0x05708970, GROUPS = 0x0570897C, SECTION = 0x0118F2A4 };
+    static const struct { DWORD at; void* to; } FAKES[] = {
+        {0x00DB0B90, (void*)GangOpen}, {0x00DAFB50, (void*)FakeClose}, {0x00DB1640, (void*)CsPoolAlloc},
+        {0x00BE7590, (void*)GangLook}, {0x00BE7500, (void*)GangLook}, {0x00BE7550, (void*)GangLookByHash}, {0x00BE74C0, (void*)GangLookByHash},
+        {0x00DB5500, (void*)PoolText}, {0x004AB1E0, (void*)GangAction}, {0x008491C0, (void*)GangText},
+        {0x00880090, (void*)GangMessage}, {0x00A73AF0, (void*)SameText}, {0x005F61E0, (void*)EmptyWorld}};
+    const int F = sizeof FAKES / sizeof *FAKES;
+    BYTE keep[F][5];
+    for (int i = 0; i < F; i++) SetJmp(FAKES[i].at, FAKES[i].to, keep[i]);
+    CHECK(CallTarget(0x0083853C) != 0x00AC1530 && CallTarget(0x00707459) != 0x00838CC0 && At<DWORD>(0x0116CD68) != 0x00839120, "gang vehicles not patched");
+
+    g_NodeN = 0;
+    g_CsPoolAt = 0;
+    static char filler[150][16];
+    g_GangRoot = NewNode("Table");
+    XNode* cust = AddChild(g_GangRoot, NewNode("GangCustomization"));
+    AddChild(cust, NewNode("Name", "SR2_Player_Gang_Cust"));
+    XNode* list = AddChild(cust, NewNode("gang_vehicles"));
+    auto group = [&](const char* name)
+    {
+        XNode* g = AddChild(list, NewNode("gang_vehicles"));
+        AddChild(g, NewNode("name", name));
+        return AddChild(g, NewNode("Vehicles"));
+    };
+    auto car = [&](XNode* g, const char* name) { AddChild(AddChild(g, NewNode("Vehicle")), NewNode("Vehicle", name)); };
+    XNode* first = group("initial");
+    for (const char* n : {"base1", "add_b", "base2", "add_a", "base3", "plain", "typo", "add_a"}) car(first, n);
+    XNode* more[2] = {group("more"), group("even more")};
+    for (int i = 0; i < 150; i++) { snprintf(filler[i], 16, "filler%d", i); car(more[i >= 100], filler[i]); }
+    XNode* def = AddChild(AddChild(cust, NewNode("PlayerDefaults")), NewNode("DefaultVehicles"));
+    AddChild(def, NewNode("Slot1", "base1")); AddChild(def, NewNode("Slot2", "base2")); AddChild(def, NewNode("Slot3", "base3"));
+
+    // 200 signs, their texts in reverse order
+    XNode* signs = AddChild(AddChild(cust, NewNode("Gang_Signs")), NewNode("Pose"));
+    static char sign[200][2][16];
+    for (int i = 0; i < 200; i++)
+    {
+        snprintf(sign[i][0], 16, "S%03d", 199 - i); snprintf(sign[i][1], 16, "%d", 1000 + i);
+        XNode* pose = AddChild(signs, NewNode("Pose"));
+        AddChild(pose, NewNode("display_name", sign[i][0])); AddChild(pose, NewNode("animation", sign[i][1]));
+    }
+
+    DWORD base1 = PutVehicle(5, "base1", L"M"), base2 = PutVehicle(6, "base2", L"C"), base3 = PutVehicle(7, "base3", L"Z");
+    PutVehicle(8, "plain", L"A", "ultimate");
+    C0(0x00838CA0);                                     // game init: no added car yet
+    DWORD groups = At<DWORD>(GROUPS), cars = At<DWORD>(groups);
+    CHECK(At<BYTE>(0x05708985) == 3 && At<DWORD>(groups + 4) == 8 && At<DWORD>(cars) == base1 && !At<DWORD>(cars + 4), "table as the game reads it");
+    auto world = [] { Call(CallTarget(0x007073B9), 0, 0, nullptr); Call(CallTarget(0x00707459), 0, 0, nullptr); };
+    auto chosen = [](const char* what, DWORD a, DWORD b, DWORD c)
+    {
+        CHECK(At<DWORD>(CHOSEN) == a && At<DWORD>(CHOSEN + 4) == b && At<DWORD>(CHOSEN + 8) == c, "%s: %08X %08X %08X, not %08X %08X %08X", what,
+              At<DWORD>(CHOSEN), At<DWORD>(CHOSEN + 4), At<DWORD>(CHOSEN + 8), a, b, c);
+    };
+    world();
+    int wrong = 0;
+    for (int i = 0; i < 200; i++) wrong += At<int>(0x05708148 + i * 4) != 199 - i;
+    CHECK(At<BYTE>(0x05708986) == 200 && !wrong && At<DWORD>(0x0570896C) == At<DWORD>(0x05708980), "%u signs, %d sorted wrong", At<BYTE>(0x05708986), wrong);
+    CHECK(At<DWORD>(groups + 4) == 3 && !At<DWORD>(groups + 0x18), "without added cars: %u", At<DWORD>(groups + 4));
+
+    DWORD a = PutVehicle(121, "add_a", L"B"), b = PutVehicle(122, "add_b", L"Q");
+    world();
+    chosen("new game", base1, base2, base3);
+    CHECK(At<DWORD>(groups + 4) == 5, "%u cars, not 5", At<DWORD>(groups + 4));
+    const DWORD sorted[] = {a, base2, base1, b, base3};
+    for (int i = 0; i < 5; i++)
+        CHECK(At<BYTE>(0x05708048 + i) == 0 && At<DWORD>(cars + At<BYTE>(0x05707F48 + i) * 4) == sorted[i], "sorted: entry %d is %u", i, At<BYTE>(0x05707F48 + i));
+    TestGangFixes(a, 121);
+    // the plus in the menus: rows are counted as the menu shows them
+    HMODULE lim = GetModuleHandleA("LimitAdjuster.asi");
+    auto names = (void(__cdecl*)(const char*, const char*))GetProcAddress(lim, "SrttLimits_Names");
+    auto row = (int(__cdecl*)(int, int))GetProcAddress(lim, "OfflineClass");
+    names("vehicles", "add_a\nadd_b\n");
+    for (int i = 0; i < 6; i++) CHECK((row(13, i) == 1) == (i == 0 || i == 3), "gang vehicle %d: %d", i, row(13, i));
+    At<BYTE>(groups + 8) = 1;                           // a locked group isn't in the menu
+    CHECK(row(13, 0) == 0, "locked gang vehicle marked");
+    At<BYTE>(groups + 8) = 0;
+    names("vehicles", "");
+    wrong = 0;
+    for (int i = -1; i < 201; i++) wrong += (row(12, i) == 1) != (i >= 0 && i < 200 && 199 - i >= 56);
+    CHECK(!wrong, "%d gang signs marked wrong", wrong);
+    const DWORD styles = At<DWORD>(0x05EA4114), looks = At<DWORD>(0x05EA410C);
+    At<DWORD>(0x05EA4114) = 18; At<DWORD>(0x05EA410C) = 388;
+    CHECK(row(10, 15) == 0 && row(10, 16) == 1 && row(10, 17) == 1 && row(10, 18) == 2, "gang styles");
+    CHECK(row(11, 381) == 0 && row(11, 382) == 1 && row(11, 387) == 1 && row(11, 388) == 2, "gang members");
+    At<DWORD>(0x05EA4114) = styles; At<DWORD>(0x05EA410C) = looks;
+
+    static BYTE s[G_BUFFER_SIZE], t[G_BUFFER_SIZE];
+    auto save = [](BYTE* buf, int k) { memset(buf, 0, G_BUFFER_SIZE); C1(0x00B95960, (DWORD)buf); C1(At<DWORD>(SECTION + k * 4), (DWORD)buf); Handler(k, buf); };
+    auto load = [&](BYTE* buf, int k) { world(); C1(At<DWORD>(SECTION + 4 + k * 4), (DWORD)buf); Handler(k + 1, buf); };
+    At<DWORD>(CHOSEN) = a; At<DWORD>(CHOSEN + 8) = b;
+    save(s, 0); WriteSave(16, s);
+    char line[3][32];
+    snprintf(line[0], 32, "gang=0:%08X", Hash("add_a")); snprintf(line[1], 32, "gang=1:"); snprintf(line[2], 32, "gang=2:%08X", Hash("add_b"));
+    CHECK(FileHas("sr3save_16.garage", line[0]) && !FileHas("sr3save_16.garage", line[1]) && FileHas("sr3save_16.garage", line[2]), "names not written");
+    load(ReadSaveFile(16), 0); chosen("same mods", a, base2, b);
+
+    // other numbers: add_b has add_a's old one
+    b = PutVehicle(121, "add_b", L"Q"); PutVehicle(122, "other", L"K"); a = PutVehicle(130, "add_a", L"B");
+    load(ReadSaveFile(16), 0); chosen("other numbers", a, base2, b);
+    load(s, 0); chosen("checkpoint", a, base2, b);
+    // a co-op client: the live choices are the host's, the client's own ones lie aside
+    load(s, 2);
+    CHECK(At<BYTE>(0x05D1503F) == 130 && At<BYTE>(0x05D15040) == 6 && At<BYTE>(0x05D15041) == 121, "client: %u %u %u",
+          At<BYTE>(0x05D1503F), At<BYTE>(0x05D15040), At<BYTE>(0x05D15041));
+    chosen("client: the host's", base1, base2, base3);
+    save(t, 2); WriteSave(17, t);
+    CHECK(FileHas("sr3save_17.garage", line[0]) && FileHas("sr3save_17.garage", line[2]), "client: names not written");
+
+    // add_a's mod is gone: a stand-in, the name stays with the save, and it comes back
+    PutVehicle(130, nullptr);
+    load(ReadSaveFile(16), 0); chosen("missing", base1, base2, b);
+    save(t, 0); WriteSave(17, t);
+    CHECK(FileHas("sr3save_17.garage", line[0]), "missing car's name not kept");
+    a = PutVehicle(140, "add_a", L"B");
+    load(ReadSaveFile(17), 0); chosen("back", a, base2, b);
+    PutVehicle(140, nullptr);
+    load(ReadSaveFile(17), 0);
+    At<DWORD>(CHOSEN) = base3;                          // the player picks another one instead
+    save(t, 0); WriteSave(17, t);
+    CHECK(!FileHas("sr3save_17.garage", line[0]), "name of a car that was replaced");
+    world(); save(t, 0); WriteSave(17, t);
+    CHECK(!FileHas("sr3save_17.garage", "gang="), "new game has cars of the old one");
+
+    // no names (an older save): by number, a number without a car gets the stand-in
+    strcpy(FindFile("sr3save_16.garage")->name, "elsewhere");
+    BYTE* f = ReadSaveFile(16);
+    load(f, 0); chosen("no file", b, base2, VehicleAt(122));
+    PutVehicle(121, nullptr);
+    load(f, 0); chosen("no file, no car", base1, base2, VehicleAt(122));
+    memset(g_GangMessage, 0, sizeof g_GangMessage);
+    g_GangMessage[0x23] = 200; g_GangMessage[0x24] = 7; g_GangMessage[0x25] = 121;
+    DWORD none[4] = {};
+    Call(At<DWORD>(0x0116CD68), 0, 4, none); chosen("host's cars", base1, base3, base3);
+
+    // looks: a missing one and its style become random / generic, one that is there stays; signs: the last one, and one too many
+    DWORD random = (DWORD)g_GangLook, there = random + 8;
+    save(t, 0);
+    At<DWORD>((DWORD)t + 0x2B68) = At<DWORD>((DWORD)t + 0x2B68 + 0x10) = 0xBAD;
+    At<DWORD>((DWORD)t + 0x2B68 + 4) = 0x600D; At<DWORD>((DWORD)t + 0x2B68 + 0x14) = 0xBAD;
+    At<BYTE>((DWORD)t + 0x2B68 + 0x21) = 199;
+    load(t, 0);
+    CHECK(At<DWORD>(0x0570894C) == random && At<DWORD>(0x0570895C) == random && At<DWORD>(0x05708950) == there && !At<DWORD>(0x05708960), "looks %08X %08X %08X %08X",
+          At<DWORD>(0x0570894C), At<DWORD>(0x0570895C), At<DWORD>(0x05708950), At<DWORD>(0x05708960));
+    CHECK(At<DWORD>(At<DWORD>(0x0570896C) + 4) == 1199, "sign 200 not chosen");
+    save(s, 0);                                         // reads the looks: crashes with an empty one
+    CHECK(At<BYTE>((DWORD)s + 0x2B68 + 0x21) == 199, "sign 200 not saved");
+    At<BYTE>((DWORD)t + 0x2B68 + 0x21) = 200;
+    load(t, 0);
+    CHECK(At<DWORD>(At<DWORD>(0x0570896C) + 4) == 1000, "missing sign");
+
+    // 103 + 50 cars: 128 at most, or the game's signed counters run off
+    for (int i = 0; i < 150; i++) PutVehicle(i < 100 ? 10 + i : 23 + i, filler[i], L"F");
+    world();
+    CHECK(At<DWORD>(groups + 4) == 3 && At<DWORD>(groups + 0x18) == 100 && At<DWORD>(groups + 0x2C) == 25, "full list: %u + %u + %u",
+          At<DWORD>(groups + 4), At<DWORD>(groups + 0x18), At<DWORD>(groups + 0x2C));
+    for (int i = 0; i < 256; i++) memset((void*)VehicleAt(i), 0, 0xB80);
+    for (const char* n : {"elsewhere", "sr3save_16.sr3s_pc", "sr3save_17.garage", "sr3save_17.sr3s_pc"}) if (FakeFile* x = FindFile(n)) x->name[0] = 0;
+    for (int i = 0; i < F; i++) memcpy((void*)FAKES[i].at, keep[i], 5);
+    Out("gang vehicles: added cars listed, saved by name, gone and back\n");
+}
+
 static void TestGarage()
 {
     Out("-- garage\n");
@@ -2075,6 +3747,12 @@ static void TestGarage()
     extra[0x6C] = 0x60;
     CHECK(!Call(0x005F6760, 0, 3, x), "garage larger than the game's");
     EmptyGarage();
+    TestMissingCar();
+    TestGarageNames(0);
+    TestGarageNames(1);
+    TestGarageNames(20);
+    TestGarageNames(18);
+    TestGangCars();
     Out("%d files written\n", g_FileWrites);
     memcpy((void*)0x00B98770, keep[0], 5); memcpy((void*)0x00B99DC0, keep[1], 5);
     memcpy((void*)0x00DABAD0, keep[2], 5); memcpy((void*)0x00B942F0, keep[3], 5);
@@ -2161,6 +3839,57 @@ static void TestExplosionLimit(DWORD expect)
 }
 
 // ---- auto-sizing: SrttLimits_Need grows each limit in place, refuses once the table is in use ----
+// The part of FUN_005D42D0 that puts the sizes of the streaming memory on its stack, run as it is patched now.
+static DWORD g_Frame[0x18], g_FrameSp, g_FrameEsi, g_FrameEax;
+static void __declspec(naked) FrameEnd()
+{
+    __asm
+    {
+        mov g_FrameEax, eax
+        mov g_FrameEsi, esi
+        mov esi, esp
+        mov edi, offset g_Frame
+        mov ecx, 0x18
+        cld
+        rep movsd
+        mov esp, g_FrameSp
+        popad
+        ret
+    }
+}
+static void __declspec(naked) FrameRun()
+{
+    __asm
+    {
+        pushad
+        mov g_FrameSp, esp
+        sub esp, 0x60
+        mov eax, 0x005D5347
+        jmp eax
+    }
+}
+static void CheckSlotSizes(DWORD vehicle, DWORD character, DWORD closeup)
+{
+    BYTE* end = (BYTE*)0x005D538A, old[5];
+    DWORD prot;
+    VirtualProtect(end, 5, PAGE_EXECUTE_READWRITE, &prot);
+    memcpy(old, end, 5);
+    end[0] = 0xE9;
+    *(int*)(end + 1) = (int)((DWORD)FrameEnd - (DWORD)end - 5);
+    FlushInstructionCache(GetCurrentProcess(), end, 5);
+    FrameRun();
+    memcpy(end, old, 5);
+    VirtualProtect(end, 5, prot, &prot);
+    FlushInstructionCache(GetCurrentProcess(), end, 5);
+    const DWORD* f = g_Frame;
+    CHECK(f[0x10 / 4] == 20 * vehicle && f[0x30 / 4] == vehicle && f[0x2C / 4] == 0x300000, "vehicle sizes %X / %X / %X", f[4], f[12], f[11]);
+    CHECK(g_FrameEsi == character && g_FrameEax == 25 * character && f[0x34 / 4] == 0x14000, "character sizes %X / %X / %X", g_FrameEsi, g_FrameEax, f[13]);
+    // cutscene close-ups: 4 slots, taken off what the block has more
+    CHECK(f[0x18 / 4] == 0xAF0000 + 4 * (closeup - 0x280000) && At<DWORD>(0x005D5442) == closeup && At<DWORD>(0x005D5460) == closeup
+          && At<DWORD>(0x005D4F77) == closeup && closeup <= At<DWORD>(0x005D4F49), "close-up sizes %X / %X / %X / %X", f[6],
+          At<DWORD>(0x005D5442), At<DWORD>(0x005D5460), At<DWORD>(0x005D4F77));
+}
+
 static void TestAuto()
 {
     Out("-- auto-sizing\n");
@@ -2293,14 +4022,35 @@ static void TestAuto()
     CHECK(c == 1210 && At<DWORD>(0x005C3EC7) == 1210, "vfx grow: %u", c);
     c = need("explosions", 300);
     CHECK(c == 330, "explosions grow: %u", c);
-    // vehicle slot 3 MB -> 1,932,670 needed: enough; 3 MB -> 3.3 MB rounded to 64 KB = 0x350000, all five imm32s
-    CHECK(need("vehicle slot", 1932670) == 0x300000, "vehicle slot enough");
+    // vehicle slot 2 MB as in the game -> 1,451,154 needed (the game's biggest): enough, nothing written; then with the 10%
+    // spare, rounded to 64 KB: 1,932,670 -> 0x210000, 2 MB + 1 -> 0x240000, 3 MB -> 0x350000. The characters keep their size
+    CHECK(need("vehicle slot", 1451154) == 0x200000 && At<DWORD>(0x005D5362) == 20 * 0x200000, "vehicle slot enough");
+    CheckSlotSizes(0x200000, 0x200000, 0x280000);
     At<DWORD>(0x0489CD1C + 0x38) = 1;               // FUN_005D3AC0 has run
-    CHECK(need("vehicle slot", 0x300000) == 0x300000, "vehicle slot grown after setup");
+    CHECK(need("vehicle slot", 0x300000) == 0x200000, "vehicle slot grown after setup");
+    CHECK(need("character slot", 0x300000) == 0x200000, "character slot grown after setup");
+    CHECK(need("character close-up", 0x300000) == 0x280000, "character close-up grown after setup");
     At<DWORD>(0x0489CD1C + 0x38) = 0;
+    c = need("vehicle slot", 1932670);
+    CHECK(c == 0x210000, "vehicle slot spare: %X", c);
+    c = need("vehicle slot", 0x200001);
+    CHECK(c == 0x240000, "vehicle slot first step: %X", c);
+    CheckSlotSizes(0x240000, 0x200000, 0x280000);
     c = need("vehicle slot", 0x300000);
-    CHECK(c == 0x350000 && At<DWORD>(0x005D5348) == 0x350000 && At<DWORD>(0x005D5352) == 25 * 0x350000
-          && At<DWORD>(0x005D5362) == 20 * 0x350000 && At<DWORD>(0x005D58E9) == 2 * 0x350000, "vehicle slot grow: %X", c);
+    CHECK(c == 0x350000 && At<DWORD>(0x005D58E9) == 2 * 0x350000, "vehicle slot grow: %X", c);
+    // characters: 1.05 MB enough; 4 MB -> 4.4. Close-ups: the game's biggest + 10% -> 0x2A0000; 10 MB -> 0xA80000; more than
+    // the co-op player's 16 MB block: stays at that
+    CHECK(need("character slot", 1054124) == 0x200000, "character slot enough");
+    c = need("character slot", 0x400000);
+    CHECK(c == 0x470000, "character slot grow: %X", c);
+    c = need("character close-up", 2499088);
+    CHECK(c == 0x2A0000, "character close-up spare: %X", c);
+    CheckSlotSizes(0x350000, 0x470000, 0x2A0000);
+    c = need("character close-up", 10000000);
+    CHECK(c == 0xA80000, "character close-up grow: %X", c);
+    CheckSlotSizes(0x350000, 0x470000, 0xA80000);
+    c = need("character close-up", 0xFFFFFF);
+    CHECK(c == 0x1000000, "character close-up most: %X", c);
     // animations (test ini 6800) -> 5993 needed: enough; 6600 -> 7260; in use: kept; 9000 -> the 7500 ceiling.
     // The anim FILE tables are never touched (7500 = id-space bound): cap, records base, slot count unchanged
     DWORD apr = At<DWORD>(0x00499F27), aph = At<DWORD>(0x00499ED9);
@@ -2657,6 +4407,130 @@ static void CheckSound(const char* what, DWORD* record, const DWORD* e, DWORD ba
     }
 }
 
+// player voices: the game's own set-up of all voice slots, then its reading of a line map with 4096 lines
+static DWORD FindLine(DWORD map, DWORD line, DWORD persona)      // FUN_004921E0: map in eax
+{
+    DWORD r;
+    __asm {
+        push ebx
+        push esi
+        push edi
+        mov eax, map
+        mov ecx, line
+        mov edx, persona
+        mov ebx, esp
+        push edx
+        push ecx
+        mov ecx, 0x004921E0
+        call ecx
+        mov esp, ebx
+        pop edi
+        pop esi
+        pop ebx
+        mov r, eax
+    }
+    return r;
+}
+static int __cdecl OwnSprintf(char* to, const char* fmt, ...)      // the game's needs its C runtime started
+{
+    va_list a; va_start(a, fmt); const int n = vsprintf(to, fmt, a); va_end(a);
+    return n;
+}
+// the block all scripts share: set up as FUN_005D3440 does it, then filled through the heap's own realloc
+static void TestScriptMemory()
+{
+    Out("-- script memory\n");
+    const DWORD POOL = 0x0489D620, size = At<DWORD>(0x005D3C07);
+    CHECK(size == 0x1000000 && At<DWORD>(0x005D3C47) == size && At<DWORD>(0x005D3DC1) == size && At<DWORD>(0x005D3DC9) == size,
+          "script memory operands %X %X %X %X", size, At<DWORD>(0x005D3C47), At<DWORD>(0x005D3DC1), At<DWORD>(0x005D3DC9));
+    if (At<DWORD>(0x06187964)) { CHECK(false, "script memory already set up"); return; }
+    void* block = VirtualAlloc(nullptr, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    CHECK(block, "no memory for the test");
+    if (!block) return;
+    Call(0x00DB1380, POOL, 0, nullptr);
+    At<DWORD>(POOL) = 0x01120ACC;
+    At<DWORD>(POOL + 0x38) = (DWORD)block;
+    At<DWORD>(POOL + 0x3C) = At<DWORD>(0x005D3C47);
+    const DWORD take[4] = {At<DWORD>(0x005D3DC9), 0, 0, 0};
+    const DWORD base = Call(0x00DB1640, POOL, 4, take);
+    CHECK(base == (DWORD)block, "the pool gave %X instead of %p", base, block);
+    if (base != (DWORD)block) return;
+    typedef void (__cdecl* SetFn)(DWORD, DWORD);
+    ((SetFn)0x00E7C7E0)(base, At<DWORD>(0x005D3DC1));
+    InitializeCriticalSection((CRITICAL_SECTION*)0x06187978);          // the heap's lock (its static initialiser hasn't run)
+    typedef BYTE* (__cdecl* ReallocFn)(void*, DWORD);
+    ReallocFn heap = (ReallocFn)0x00E7C4F0;
+    BYTE* got[20] = {};
+    int n = 0;
+    while (n < 15 && (got[n] = heap(nullptr, 0x100000 - 0x100)) != nullptr) { memset(got[n], n + 1, 0x100000 - 0x100); n++; }
+    // not until it is full: the failure path needs the CRT's errno, which isn't set up here
+    CHECK(n == 15, "%d of 15 blocks of 1 MB fit (8 MB: 7)", n);
+    bool ok = true;
+    for (int i = 0; i < n; i++)
+        ok = ok && got[i] >= (BYTE*)base && got[i] + 0x100000 - 0x100 <= (BYTE*)base + size && got[i][0] == i + 1 && got[i][0x100000 - 0x101] == i + 1;
+    CHECK(ok, "blocks overlap or lie outside");
+    CHECK(At<DWORD>(0x0618796C) <= base + size, "end of the used part %X past %X", At<DWORD>(0x0618796C), base + size);
+    typedef DWORD (__cdecl* AskFn)();
+    CHECK(((AskFn)0x00E7C800)() == size, "the size the garbage collector asks for");
+    Out("script memory: %d MB in blocks of 1 MB\n", n);
+}
+
+static void TestVoices()
+{
+    Out("-- player voices\n");
+    const DWORD POOL = 0x0491E528, VOICE = 0x0490C718;
+    const DWORD arrays[2][5] = {{0x0490BA48, 0x50, 0x29, 0x0043B270, 0x0043B000}, {VOICE, 0xE8, 5, 0x00496010, 0x007095F0}};
+    for (auto& a : arrays) Call(0x00EA8578, 0, 5, a);           // their static initialisers
+    Call(0x00DB1380, POOL, 0, nullptr);
+    At<DWORD>(POOL) = 0x01120ACC;
+    const DWORD init[5] = {0x0489CA20, At<DWORD>(0x0070A79A), 0x01142F38, 1, 0};
+    Call(0x0070A7AD + At<DWORD>(0x0070A7A9), POOL, 5, init);    // what the set-up calls
+    const DWORD size = At<DWORD>(POOL + 0x3C), before = At<DWORD>(POOL + 0x44);
+    CHECK(size > 0xFDC00 && At<DWORD>(POOL + 0x38) && before == 0, "voice pool %X, %X used", size, before);
+    CHECK(At<DWORD>(POOL + 0x40) == 1, "voice pool alignment %u", At<DWORD>(POOL + 0x40));
+    for (DWORD a = 0x06539074; a <= 0x0653907C; a += 4) if (!At<DWORD>(a)) At<DWORD>(a) = 1;     // "file functions are set"
+    BYTE keep[5];
+    SetJmp(0x00EA896A, (void*)OwnSprintf, keep);
+    Call(0x0070A5D0, POOL, 0, nullptr);
+    memcpy((void*)0x00EA896A, keep, 5);
+    for (int i = 0; i < 5; i++) CHECK(At<BYTE>(VOICE + i * 0xE8 + 0xE0) == 1, "voice kind %d not ready", i);
+    // the other users of the pool keep what they had: the raise takes no more than was added
+    const DWORD added = 2146 * (0x10 + 0x14 * 2) + 2746 * 0x10 * 2;
+    CHECK(size - 0xFDC00 >= added, "pool %X, %X added needed", size, added);
+    Out("voice pool: slots use %u of %u bytes\n", At<DWORD>(POOL + 0x44), size);
+    CHECK(At<DWORD>(VOICE + 0xA4) == 4096 && At<DWORD>(VOICE + 8) == 2 && At<DWORD>(VOICE + 0xDC) == 2, "%u recordings, %u slots",
+          At<DWORD>(VOICE + 0xA4), At<DWORD>(VOICE + 8));
+
+    DWORD* file = (DWORD*)At<DWORD>(0x06538300);
+    const DWORD bytes = 12 + 4096 * 0x20, room = At<DWORD>(0x00553AA5);
+    CHECK(file && room > bytes, "line map buffer %X", room);
+    if (!file || room <= bytes || !At<BYTE>(VOICE + 0xE0)) return;
+    MEMORY_BASIC_INFORMATION mi;
+    CHECK(VirtualQuery(file, &mi, sizeof mi) && mi.RegionSize >= room, "line map buffer smaller than its size");
+    for (int slot = 0; slot < 2; slot++)
+    {
+        DWORD* f = file;
+        *f++ = 0x564C4D44; *f++ = 1; *f++ = 4096;
+        for (DWORD i = 0; i < 4096; i++)
+        {
+            const DWORD line[8] = {0x1234, 0x9E3779B1 * (i + 1), 1, 1, 0x50000000 + i + slot, i & 0x7F, 3, 0};
+            memcpy(f, line, sizeof line);
+            f += 8;
+        }
+        const DWORD rec = At<DWORD>(VOICE + 0xD8) + slot * 0x20, map = At<DWORD>(rec);
+        CHECK(At<WORD>(map + 4) == 4096, "room for %u lines", At<WORD>(map + 4));
+        C1(0x00495D30, rec);
+        int wrong = 0;
+        for (DWORD i = 0; i < 4096; i++)
+        {
+            DWORD at = FindLine(map, 0x9E3779B1 * (i + 1), 0x1234);
+            wrong += !at || At<DWORD>(At<DWORD>(at) + 1) != 0x50000000 + i + slot;
+        }
+        CHECK(!wrong, "slot %d: %d of 4096 lines missing or wrong", slot, wrong);
+        CHECK(At<DWORD>(rec + 0x14) == 0x67, "slot %d not loaded", slot);
+    }
+}
+
 static void TestMediaSectors()
 {
     Out("-- media bank size\n");
@@ -2807,18 +4681,26 @@ static DWORD WINAPI TestThread(LPVOID)
                 TestCoop();
                 TestSlots();
                 TestCharacters();
+                TestGangStyles();
                 TestDefinitionPools();
                 TestDocumentNames();
                 TestHomieSave();
+                TestLevelRewards();
                 TestCheats();
                 TestAnimGroups();
                 TestAnimProps();
                 TestRanks();
                 TestPersonalities();
+                TestBehaviors();
+                TestDamageTypes();
                 TestTriggers();
                 TestEffects();
                 TestContainers();
                 TestMediaSectors();
+                TestVoices();
+                TestScriptMemory();
+                TestClothingStores();           // last: makes the game's own parser crash, which the crash log counts
+                TestRealStores();
                 Out(g_Fail ? "SELFTEST FAILED (%d)\n" : "SELFTEST ALL OK\n", g_Fail);
                 r = g_Fail ? 1 : 0;
             }

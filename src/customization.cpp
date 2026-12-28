@@ -666,8 +666,29 @@ static void InstallObscuredVids()
     Log("  obscured VIDs: %u -> %u at 0x%08X (2 operands, caps 0x%08X / 0x%08X)", VID_OLD, n, (DWORD)buf, VID_CAPS[0], VID_CAPS[1]);
 }
 
+// ---- clothing records --------------------------------------------------------------------
+// Pool 0x0489D398 "cust data": the base clothing and outfit tables, and per world the stores, hair and gang lists. 0x60000
+// bytes from FUN_005D3440 (malloc: push 0x005D3958, size stored at 0x005D3993).
+static const DWORD CUSTDATA_POOL = 0x0489D398, CUSTDATA_PUSH = 0x005D3958, CUSTDATA_STORE = 0x005D3993;
+static const DWORD CUSTDATA_OLD = 0x60000, CUSTDATA_NEW = 0x200000;
+static bool CustDataUsage(DWORD& used, DWORD& cap) { return PoolUsage(CUSTDATA_POOL, used, cap); }
+static void InstallCustData()
+{
+    static const BYTE PUSH[] = {0x68, 0x00, 0x00, 0x06, 0x00}, STORE[] = {0xC7, 0x05, 0xD4, 0xD3, 0x89, 0x04, 0x00, 0x00, 0x06, 0x00};
+    AddUsage("clothing records memory", CustDataUsage, true);
+    if (!Matches(CUSTDATA_PUSH, PUSH, sizeof PUSH) || !Matches(CUSTDATA_STORE, STORE, sizeof STORE))
+    {
+        Log("  clothing records: unexpected code at 0x%08X / 0x%08X -- NOT raised", CUSTDATA_PUSH, CUSTDATA_STORE);
+        return;
+    }
+    Write32(CUSTDATA_PUSH + 1, CUSTDATA_NEW);
+    Write32(CUSTDATA_STORE + 6, CUSTDATA_NEW);
+    Log("  clothing records memory: %u -> %u KB", CUSTDATA_OLD / 1024, CUSTDATA_NEW / 1024);
+}
+
 void InstallCustomization()
 {
+    InstallCustData();
     AddUsage("containers (registry)", ContainerMapUsage);
     InstallContainerRegistry();
     AddUsage("preload pool", PreloadPoolUsage, true);

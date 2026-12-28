@@ -67,6 +67,8 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <set>
+#include <string>
 
 // game functions (all cdecl unless noted)
 static const DWORD FN_NAME_TO_SLOT   = 0x00AC18D0; // u16 (const char* name)
@@ -85,6 +87,7 @@ static const DWORD FN_UNLOCK_UNLOAD  = 0x0071CAB0; // framework unlockables unlo
 static const DWORD FN_STRICMP        = 0x00EAE598; // int (a, b)
 static const DWORD FN_XML_INT        = 0x00DAFFE0; // void (int* out, node, key)
 static const DWORD FN_XML_FIRST      = 0x00DAFBD0; // node (parent, tag)
+static const DWORD FN_FILE_EXISTS    = 0x00DAD2C0; // char (const char* file name)
 static const DWORD FN_XML_NEXT       = 0x00DAFBE0; // node (parent, node, tag)
 
 // call sites (E8 rel32) and table slots
@@ -157,7 +160,7 @@ struct Pending
     int flag;           // spawn: FN_RESOLVE_PAIR's pack check
     DWORD state;        // last value written / found (for the log)
 };
-static Pending g_P[256];
+static Pending g_P[4096];
 static int g_N;
 static char g_CheatName[64], g_CheatVariant[64];
 static DWORD g_SpawnDst, g_NotorietyEntry;
@@ -365,6 +368,44 @@ static int VehicleIndex(void* doc, void* node)
     return -1;
 }
 
+// An added car needs <name>_veh.xtbl and <name>.xtbl. If they are missing (the car's own mod was removed, but a table
+// that lists it is still there), the game takes another car's file in its place and crashes on it, which would lose
+// every added car after this one too. Such a car is left out instead.
+static bool HasFiles(void* node)
+{
+    const char* name = ((const char*(__cdecl*)(void*, const char*))FN_XML_TEXT)(node, "Name");
+    if (!name || !*name) return false;
+    for (const char* format : {"%s_veh.xtbl", "%s.xtbl"})
+    {
+        char file[0x101];
+        _snprintf(file, sizeof file, format, name);
+        file[sizeof file - 1] = 0;
+        if (((char(__cdecl*)(const char*))FN_FILE_EXISTS)(file)) continue;
+        static std::set<std::string> logged;
+        if (logged.insert(name).second)
+            Log("new vehicles: WARNING: %s is listed in vehicles.xtbl, but %s is missing (is the car's mod removed?): this car is left out", name, file);
+        return false;
+    }
+    return true;
+}
+
+// Both collectors ask for every <Vehicle> in order. FUN_00ACD530 copies the names into a stack buffer for 132 (0x84) of
+// them without a check, so an added car past the 132nd is left out.
+static const int MAX_ADDED = 132;
+static bool HasRoom(int index, void* node)
+{
+    static int last = -1, taken;
+    if (index <= last) taken = 0;               // the next collector starts at the first entry
+    last = index;
+    if (index < VANILLA_VEHICLES || !HasFiles(node)) return false;
+    if (taken++ < MAX_ADDED) return true;
+    const char* name = ((const char*(__cdecl*)(void*, const char*))FN_XML_TEXT)(node, "Name");
+    static std::set<std::string> logged;
+    if (logged.insert(name).second)
+        Log("new vehicles: WARNING: %s is left out: the game has room for %d added cars", name, MAX_ADDED);
+    return false;
+}
+
 // stricmp(filter, entry framework) of the vehicle-name collectors: 0 = take the entry
 static int __cdecl HookVehicleFilter(const char* filter, const char* fw, void* doc, void* node)
 {
@@ -374,8 +415,8 @@ static int __cdecl HookVehicleFilter(const char* filter, const char* fw, void* d
     int i = VehicleIndex(doc, node);
     if (i < 0)
         return r;
-    bool added = i >= VANILLA_VEHICLES;
-    return added == g_SecondPass ? 0 : 1;   // init: the vanilla 104 only; 2nd pass: the added ones only
+    if (g_SecondPass) return HasRoom(i, node) ? 0 : 1;
+    return i < VANILLA_VEHICLES ? 0 : 1;   // init: the vanilla 104 only; 2nd pass: the added ones only
 }
 
 __declspec(naked) static void HeavyFilterStub()     // ESI node, EBP doc

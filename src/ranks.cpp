@@ -11,7 +11,14 @@
 // capacity is kept generous and [Auto] "spawn ranks" (loader: <Rank> count) grows it while no rank is loaded.
 // All sites CEG-clear (ceg_audit\windows.txt, 2026-10-15).
 
+//
+// Weapons of a rank (<weapon_loadout_elm>: melee, firearm, thrown): the parser takes any weapon of the base table, also
+// added ones, and drops a name it doesn't find without a word (the DLC tables load later). When a character spawns,
+// FUN_009D2A90 leaves out a weapon the character has no animation for (FUN_009B9A60). Both are written to the log.
+
 #include "common.h"
+#include <set>
+#include <string>
 
 static const DWORD SR_TABLE = 0x05EB1A20, SR_SIZE = 0x698, SR_OLD = 55, SR_MAX = 1024;
 static const DWORD SR_COUNT = 0x05EB1998, SR_CLEAR = 0x00BE8FDB, SR_ROT = 0x05EB07D0;
@@ -34,8 +41,46 @@ static DWORD SrGrow(DWORD want)
     return g_SrCap;
 }
 
+static const DWORD CALL_FIND_WEAPON[] = {0x00BE9290, 0x00BE92BE, 0x00BE92EC}, FN_FIND_WEAPON = 0x00B800B0;
+static const DWORD CALL_CAN_USE = 0x009D2BC5, FN_CAN_USE = 0x009B9A60;
+
+static bool FirstTime(const std::string& what)
+{
+    static std::set<std::string> seen;
+    return seen.insert(what).second;
+}
+
+static void* __cdecl FindWeapon(const char* name)
+{
+    void* weapon = ((void*(__cdecl*)(const char*))FN_FIND_WEAPON)(name);
+    if (!weapon && name && *name && FirstTime(name))
+        Log("spawn ranks: weapon \"%s\" isn't in the base weapons.xtbl -- left out", name);
+    return weapon;
+}
+
+static bool __cdecl CanUse(BYTE* character, const char** weapon)
+{
+    bool ok = ((bool(__cdecl*)(BYTE*, const char**))FN_CAN_USE)(character, weapon);
+    if (ok) return true;
+    DWORD info = *(DWORD*)(character + 0xF0);
+    const char* rank = info ? **(const char***)(info + 0x28) : "?";
+    if (FirstTime(std::string(rank) + "/" + *weapon))
+        Log("spawn ranks: %s can't use %s: the character has no animations for this kind of weapon", rank, *weapon);
+    return false;
+}
+
+static void InstallRankLog()
+{
+    bool ok = CallTarget(CALL_CAN_USE) == FN_CAN_USE;
+    for (DWORD at : CALL_FIND_WEAPON) ok = ok && CallTarget(at) == FN_FIND_WEAPON;
+    if (!ok) { Log("  spawn ranks: unexpected code -- weapons that are left out aren't logged"); return; }
+    for (DWORD at : CALL_FIND_WEAPON) Write32(at + 1, (DWORD)FindWeapon - (at + 5));
+    Write32(CALL_CAN_USE + 1, (DWORD)CanUse - (CALL_CAN_USE + 5));
+}
+
 void InstallRanks()
 {
+    InstallRankLog();
     AddUsage("spawn ranks", SrUsage);
     DWORD n = (DWORD)IniInt("Characters", "SpawnRanks", 256);
     if (n > SR_MAX) n = SR_MAX;
