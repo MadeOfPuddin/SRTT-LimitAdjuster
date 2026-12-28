@@ -86,7 +86,8 @@ above that without you editing the ini:
 | Lines per player voice | 1,350 | 4,096 | 4,096 | |
 | Recordings per player voice | 1,950 | 4,096 | 4,096 | |
 | Size of a bank with audio | 128 MB | 2 GB | 2 GB | |
-| Vehicles (132 of them added cars) | 132 | 253 | 253 | |
+| Vehicles in total | 132 | 253 | 253 | |
+| Added cars (with all DLC) | 11 | 132 | 132 | |
 | DLC and added cars in the garage | 20 | all | all | |
 | Memory per streamed vehicle | 2 MB | 2 MB, more when your cars need it | 8 MB | with the loader |
 | Clothing slot types | 24 | 32 | 32 | |
@@ -118,7 +119,8 @@ above that without you editing the ini:
 | Memory of all scripts (menus, HUD, missions) | 8 MB | 16 MB | 16 MB | |
 | UI images | 1,664 | 2,048 | 2,304 | with the loader |
 | Names of UI screens and their scripts | 12 KB | 64 KB | 64 KB | |
-| Texts of the game / of the DLC | 1088 KB / 50 KB | 1088 KB / 50 KB | 64 MB each | with the loader |
+| Memory for the game's texts | 1,088 KB | 1,088 KB, more when your mods need it | 64 MB | with the loader |
+| Memory for the DLC's texts | 50 KB | 50 KB, more when your mods need it | 64 MB | with the loader |
 
 If a mod has very large explosions that leave nearby people or cars unharmed,
 raise `[Effects] ExplosionTargets` in the ini, for example to 1024.
@@ -318,8 +320,6 @@ Your saves keep working, each with 20 of its DLC and added garage cars.
 
 - Other plugins that raise the same limits conflict with this one. Use one.
 - A save keeps at most 200 unlocked cheats.
-- A save has room for the status of 28 homies, and those in use come first.
-  The others start fresh after loading and can still be called once unlocked.
 - `[Anim] AnimFiles` (more than 7,500 animation files) is experimental and
   off by default.
 - The garage still holds 64 stored cars.
